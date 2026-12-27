@@ -10,6 +10,7 @@ import unittest
 INPUT = Path(__file__).resolve().parents[1] / "package/Tb710fuInput"
 REPLAY = r"""
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include "Tb710fuInputHardware.h"
 #include "Tb710fuGeni.h"
@@ -43,7 +44,55 @@ static uint32_t rd32(const Region &r, uint32_t reg) {
     }
     return r.regs[reg/4];
 }
+// A pin-level WCD peer. Decode START, repeated START, data, ACK, and STOP
+// on the actual GPIO path. No direct register callbacks from the driver.
+static unsigned edges, bits, octet, byteNo, starts, stops;
+static bool selected, reading, peerLow, nack, stretch;
+static void pinWrite(uint32_t off, uint32_t v) {
+    const unsigned i = off/4;
+    assert(i == 0 || i == 1 || i == 1024 || i == 1025);
+    if (i & 1u) {
+        assert(!(pins[i-1] & 512u));
+        pins[i] = (pins[i]&1u) | (v&2u);
+        return;
+    }
+    const bool oldClock = !(pins[1024] & 512u), oldData = !(pins[0] & 512u);
+    pins[i] = v;
+    const bool clock = !(pins[1024] & 512u), data = !(pins[0] & 512u);
+    assert(!(v & 512u) || !(pins[i+1] & 2u));
+    if (clock && oldClock && oldData != data) {
+        selected = !data;
+        if (selected) { ++starts; bits = octet = byteNo = 0; reading = false; }
+        else ++stops;
+    }
+    if (!clock) peerLow = false;
+    if (selected && clock && !oldClock) {
+        ++edges;
+        if (bits == 8) {
+            if (!reading) {
+                peerLow = !nack;
+                if (!byteNo) {
+                    assert((octet >> 1) == 0xe);
+                    reading = octet & 1;
+                } else if (byteNo == 1) indexReg = uint8_t(octet);
+                else {
+                    chip[indexReg] = uint8_t(octet);
+                    if (indexReg == 3) chip[7] = (chip[3] & 0x60) ? (chip[4] & 0x80 ? 0x84 : 0x48) : 0;
+                }
+            } else { assert(data); reading = false; }
+            ++byteNo;
+            bits = octet = 0;
+        } else {
+            if (reading) peerLow = !(chip[indexReg] & (0x80u >> bits));
+            else octet = (octet << 1) | unsigned(data);
+            ++bits;
+        }
+    }
+    pins[1] = (pins[1]&2u) | unsigned(data && !peerLow);
+    pins[1025] = (pins[1025]&2u) | unsigned(clock && !stretch);
+}
 static void wr32(const Region &r, uint32_t reg, uint32_t value) {
+    if (r.regs == pins) { pinWrite(reg, value); return; }
     assert(r.regs == se);
     ++writes;
     auto &irq = se[GENI_M_IRQ_STATUS/4];
@@ -79,7 +128,7 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
         break;
     case GENI_TX_PACK0: case GENI_TX_PACK1: case GENI_RX_PACK0: case GENI_RX_PACK1:
     case GENI_BYTE_GRAN: case GENI_TX_WATERMARK: case GENI_TX_LEN: case GENI_RX_LEN:
-    case GENI_M_IRQ_EN:
+    case GENI_CLK_CFG: case GENI_SCL_COUNTERS: case GENI_M_IRQ_EN:
         se[reg/4] = value; break;
     default: assert(false);
     }
@@ -118,6 +167,42 @@ int main() {
     reject(se[GENI_TX_FIFO_STATUS/4], 1); reject(se[GENI_RX_FIFO_STATUS/4], 1);
     reject(pins[0], 4 | (1 << 9)); reject(pins[2], 1); reject(pins[1026], 1);
     assert(!strcmp(tb710fu_dp_aux_status(), "pins"));
+    // R18: the branch is on but the inherited timing is missing. A
+    // survey reports independent blockers even if timing is also bad.
+    se[GENI_CLK_CFG/4] = se[GENI_SCL_COUNTERS/4] = 0;
+    se[GENI_SE_IRQ_EN/4] = 4;
+    assert(!tb710fu_dp_aux_run(0, current, 1, false) && !writes);
+    char snapshot[1024];
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot, "clk=0 scl=0 dma=0 gsi=0 irq=4"));
+    se[GENI_SE_IRQ_EN/4] = 0;
+    assert(!tb710fu_dp_aux_claim(0, current) && !writes);
+    assert(!strcmp(tb710fu_dp_aux_status(), "clock_source"));
+    branch[0x294/4] = 1;
+    assert(tb710fu_dp_aux_run(0, current, 2, false) == 2);
+    assert(!strcmp(tb710fu_dp_aux_status(), "identified") && !chip[0]);
+    assert(!se[GENI_CLK_CFG/4] && !se[GENI_SCL_COUNTERS/4]);
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot, "configured=1 used=71/a0301a"));
+    chip[0x13] = 0;
+    assert(tb710fu_dp_aux_run(0, current, 2, false) == 2);
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot, "seen=3ff id=00000103 fn=0 usb=5 dpdm=9 en_sel_mg=98/14/00"));
+    assert(!tb710fu_dp_aux_claim(0, current) && !chip[0] && chip[3] == 0x98);
+    chip[0x13] = 1;
+    chip[0x38] = 0x55;
+    assert(!tb710fu_dp_aux_run(0, current, 2, false) && !chip[0]);
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot, "error=switch_id") && strstr(snapshot, "seen=f id=55000103"));
+    chip[0x38] = 0;
+    branch[0x2a4/4] = 3; branch[0x2b0/4] = 1;
+    assert(tb710fu_dp_aux_claim(0, current) == 1);
+    assert(!se[GENI_CLK_CFG/4] && !se[GENI_SCL_COUNTERS/4]);
+    assert(tb710fu_dp_aux_restore() && !chip[0] && chip[3] == 0x98);
+    assert(!se[GENI_CLK_CFG/4] && !se[GENI_SCL_COUNTERS/4]);
+    branch[0x2a4/4] = 0;
+    se[GENI_CLK_CFG/4] = se[GENI_SCL_COUNTERS/4] = 1;
+    commands = writes = delayed = 0;
     faults = 1;
     assert(tb710fu_dp_aux_claim(0, current) == 0 && commands == 1);
     assert(se[GENI_TX_PACK0/4] == 0x987 && se[GENI_TX_LEN/4] == 8);
@@ -133,8 +218,8 @@ int main() {
     se[GENI_TX_PACK0/4] = own;
     assert(tb710fu_dp_aux_restore() && se[GENI_TX_PACK0/4] == 0x987);
     faults = 0;
-    // Values sampled on the R17 two-lane DP + USB3 adapter. No GPIO,
-    // clock, DMA or interrupt-setting write is allowed by this model.
+    // Values sampled on the R17 two-lane DP + USB3 adapter. These trials use GENI
+    // alone. GPIO trials below additionally check pin restoration.
     pins[0] = pins[1024] = 0x2007; pins[2] = pins[1026] = 0x702;
     branch[0x284/4] = 0x4000;
     for (unsigned orientation = 0; orientation < 2; ++orientation) {
@@ -155,6 +240,32 @@ int main() {
         before = writes;
         assert(tb710fu_dp_aux_restore() && writes == before);
     }
+    active = true;
+    se[GENI_CLK_CFG/4] = se[GENI_SCL_COUNTERS/4] = 0;
+    before = writes;
+    se[GENI_SE_IRQ_EN/4] = 4;
+    assert(!tb710fu_dp_aux_run(0, current, 3, true) && !edges);
+    se[GENI_SE_IRQ_EN/4] = 0;
+    se[TB710FU_GENI_STATUS/4] = 1;
+    assert(!tb710fu_dp_aux_run(0, current, 3, true) && !edges);
+    se[TB710FU_GENI_STATUS/4] = 0;
+    nack = true;
+    assert(!tb710fu_dp_aux_run(0, current, 2, true));
+    assert(!strcmp(tb710fu_dp_aux_status(), "nack") && stops && !selected);
+    nack = false;
+    for (unsigned flip = 0; flip < 2; ++flip) {
+        int result = tb710fu_dp_aux_run(flip, current, 3, true);
+        if (result != 1) {
+            tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+            fprintf(stderr, "%s %s (edges %u, starts %u, stops %u)\n", tb710fu_dp_aux_status(), snapshot, edges, starts, stops);
+        }
+        assert(result == 1);
+        assert(chip[3] == 0xf8 && chip[4] == (flip ? 0x94 : 0x54));
+        assert(pins[0] == 0x2007 && pins[1024] == 0x2007);
+        assert(tb710fu_dp_aux_restore() && !chip[0] && chip[4] == 0x14 && chip[3] == 0x98);
+        assert(starts > stops && !selected && pins[0] == 0x2007 && pins[1024] == 0x2007);
+    }
+    assert(writes == before); // GPIO trials never write GENI registers.
     return 0;
 }
 """

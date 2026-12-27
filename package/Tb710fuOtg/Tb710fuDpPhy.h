@@ -320,6 +320,14 @@ static void programAux(bool reverse, bool dpOnly4Lane) {
     gPhy.auxReady = true;
 }
 
+// Snapshot only non-destructive words while the DP clocks are still live.
+static void readAuxConfig(uint32_t out[4]) {
+    out[0] = rd(gPhy.qmp, kOffDpPhy + kPhyPdCtl);
+    out[1] = rd(gPhy.qmp, kOffDpPhy + kPhyAuxCfg1);
+    out[2] = rd(gPhy.qmp, kOffDpPhy + kPhyAuxCfg2);
+    out[3] = rd(gPhy.qmp, kOffDpPhy + kPhyAuxIntMask);
+}
+
 static void setSwingPre(uint32_t linkRateMbps, uint32_t vLevel, uint32_t pLevel) {
     if (!gPhy.mapped) return;
     if (vLevel > 3u) vLevel = 3u;

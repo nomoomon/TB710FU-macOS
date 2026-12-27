@@ -38,3 +38,7 @@
 0048-tb710fu-pipe2-retval.patch
 0049-tb710fu-bindfs-app-cache.patch
 0050-tb710fu-volfs-union-lookup.patch
+0051-tb710fu-edge-no-premature-ecore-spill.patch
+0052-tb710fu-edge-apc1-cluster-pack.patch
+0053-tb710fu-edge-keep-kernel-off-prime.patch
+0054-tb710fu-edge-focal-prime-isolation.patch

@@ -106,6 +106,31 @@ struct AuxDiscovery {
     int switchResult;
 };
 
+// One trial per hotplug/retrain. Keep the last completed evidence even
+// when stopLocked tears down a failed link or the cable goes away.
+struct LinkTrial {
+    unsigned rate, lanes, cr, eq;
+    int error;
+    uint8_t status[6];
+};
+struct Evidence {
+    int stage, error;
+    unsigned hw, phy, lanes, rate, frames, display, edid, width, height, hz;
+    unsigned auxCtrl, auxPhy, phyCfg[4], events, dropped;
+    uint8_t caps[16];
+    LinkTrial training[3];
+    const char *busResult, *edidResult[2];
+    unsigned edidPos;
+    int edidRc;
+    bool finished, stopped;
+};
+struct AuxEvent {
+    uint32_t address, irq;
+    uint8_t len, op;
+};
+constexpr unsigned kTraceRows = 48, kTracePages = 8;
+static AuxEvent gTrace[kTraceRows * kTracePages];
+
 struct State {
     MmioRegion dp;
     IOLock *lock;
@@ -132,6 +157,8 @@ struct State {
     int stage; /* 0=idle, 1=aux, 2=dpcd, 3=edid, 4=trained, 5=video/bist, <0=error */
     int lastErr;
     AuxDiscovery discovery;
+    unsigned trial;
+    Evidence evidence;
     uint8_t dpcd[16];
     uint8_t edid[128];
     bool edidValid;
@@ -154,6 +181,7 @@ struct Route {
     uint16_t svid;
     uint32_t count;
     uint32_t panSerial;
+    unsigned trial;
     bool panPending;
     bool pending, retrain, hostReady, suspended, deviceReady, noUsb, retryScanout;
     bool checkActiveLink;
@@ -270,6 +298,8 @@ static bool notify(uint8_t port, uint8_t orientation, uint8_t mux, uint16_t svid
     ++gRoute.panSerial;
     const bool moved = routeChangedLocked(port, orientation, mux, svid, pin, hpd);
     const bool changed = gRoute.panPending || moved;
+    // A manual trial belongs only to the cable for which it was requested.
+    if (moved) gRoute.trial = 0;
     // Only an isolated IRQ on the very same route can keep the active stream.
     // Never coalesce a plug change, sleep or a requested retrain into it.
     const bool pulse = irq && hpd && !moved && !gRoute.pending;
@@ -315,6 +345,7 @@ static bool auxRouteCurrent() {
     IOLockUnlock(gRoute.lock);
     return current;
 }
+static struct sysctl_oid gDpTrialOid, gDpEvidenceOid, gDpBusOid, gDpTraceOid[kTracePages];
 static struct sysctl_oid gDpStatusOid;
 static struct sysctl_oid gDpAuxDiagOid;
 static struct sysctl_oid gDpWcdStatusOid;
@@ -335,9 +366,18 @@ static void auxClearHwIrq() {
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 }
 
-static bool initAux(bool reverse, bool dpOnly4Lane) {
+static bool initAux(bool reverse, bool dpOnly4Lane, bool phyFirst = false) {
     if (!DpPhy::prepareAux(reverse, dpOnly4Lane)) return false;
     gDp.hwVersion = rd(kAhb + kRegHwVersion);
+    auto pulse = [&]() {
+        // msm_dp_ctrl_phy_init pulses the DP PHY and its PLL before QMP AUX
+        // programming. This is DP0's AHB register, separate from USB's GCC reset.
+        wr(kAhb + kRegPhyCtrl, kPhySwReset | kPhyPllSwReset);
+        IODelay(1000);
+        wr(kAhb + kRegPhyCtrl, 0u);
+        DpPhy::programAux(reverse, dpOnly4Lane);
+    };
+    if (phyFirst) pulse();
     wr(kAhb + kRegSwReset, 1u);
     IODelay(1000);
     wr(kAhb + kRegSwReset, 0u);
@@ -349,12 +389,7 @@ static bool initAux(bool reverse, bool dpOnly4Lane) {
     wr(kAux + kRegAuxLimits, 0xffffu);
     wr(kAux + kRegAuxCtrl, 0x01u);
 
-    // msm_dp_ctrl_phy_init pulses the DP PHY and its PLL before QMP AUX
-    // programming. This is DP0's AHB register, separate from USB's GCC reset.
-    wr(kAhb + kRegPhyCtrl, kPhySwReset | kPhyPllSwReset);
-    IODelay(1000);
-    wr(kAhb + kRegPhyCtrl, 0u);
-    DpPhy::programAux(reverse, dpOnly4Lane);
+    if (!phyFirst) pulse();
     auxClearHwIrq();
     return true;
 }
@@ -405,6 +440,12 @@ static int auxTransferOnce(bool native, bool isRead, uint32_t addr, uint8_t *buf
         }
     }
     wr(kAux + kRegAuxTransCtrl, ctrl & ~0x200u);
+    if (!gDp.evidence.finished) {
+        auto &e = gDp.evidence;
+        if (e.events < kTraceRows * kTracePages) {
+            gTrace[e.events++] = {addr, st, uint8_t(size), uint8_t((native ? 2 : 0) | (isRead ? 1 : 0))};
+        } else ++e.dropped;
+    }
     if (st) wr(kAhb + kRegIntrStatus, st << 1);
 
     // Reuse the polled status. Do not count EDID, training, or link checks.
@@ -487,14 +528,19 @@ static int auxDpcdWrite(uint32_t addr, const uint8_t *buf, uint32_t size) {
 }
 
 static bool readEdidBlock(uint8_t offset, uint8_t out[128]) {
+    auto &e = gDp.evidence;
+    auto &result = e.edidResult[offset ? 1 : 0];
+    result = "transfer";
     // DpSource::readEdid restarts at the requested offset after an AUX
     // failure. A timeout may have advanced the adapter's I2C read pointer.
     for (uint32_t pos = 0; pos < 128u; pos += 16u) {
         uint8_t start = static_cast<uint8_t>(offset + pos);
+        e.edidPos = start;
         int rc = -1;
         for (int retry = 0; retry < 7; ++retry) {
             rc = auxTransferOnce(false, false, 0x50u, &start, 1u, false, true);
             if (rc == 1) rc = auxTransferOnce(false, true, 0x50u, out + pos, 16u, false, false);
+            e.edidRc = rc;
             if (rc == 16) break;
             if (rc == -19) return false;
             IODelay(1000);
@@ -502,9 +548,13 @@ static bool readEdidBlock(uint8_t offset, uint8_t out[128]) {
         if (rc != 16) return false;
     }
     static constexpr uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
-    if (!offset && memcmp(out, kHdr, 8) != 0) return false;
+    if (!offset && memcmp(out, kHdr, 8) != 0) {
+        result = "header";
+        return false;
+    }
     uint8_t sum = 0;
     for (int i = 0; i < 128; ++i) sum = (uint8_t)(sum + out[i]);
+    result = sum ? "checksum" : "ok";
     return sum == 0u;
 }
 
@@ -634,7 +684,10 @@ static unsigned trainingDelayUs(const uint8_t caps[16], bool recovery) {
 }
 
 static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool enhanced, bool tps3) {
-    if ((!DpPhy::gPhy.auxReady && !initAux(reverse, lanes == 4u)) ||
+    auto &attempt = gDp.evidence.training[linkRateMbps == 5400 ? 0 : linkRateMbps == 2700 ? 1 : 2];
+    attempt.rate = linkRateMbps;
+    attempt.lanes = lanes;
+    if ((!DpPhy::gPhy.auxReady && !initAux(reverse, lanes == 4u, gDp.trial % 10 >= 3)) ||
         !DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
         gDp.lastErr = -101;
         return false;
@@ -687,6 +740,8 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
             gDp.lastErr = -104;
             return false;
         }
+        ++attempt.cr;
+        memcpy(attempt.status, st, sizeof(st));
         if (crDone(st, lanes)) {
             okCr = true;
             break;
@@ -718,6 +773,8 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
             gDp.lastErr = -107;
             return false;
         }
+        ++attempt.eq;
+        memcpy(attempt.status, st, sizeof(st));
         if (!crDone(st, lanes)) {
             gDp.lastErr = -108;
             return false;
@@ -878,7 +935,79 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     return false;
 }
 
+static bool validTrial(int plan) {
+    if (!plan || plan == 10) return true;
+    const int level = plan / 10, bus = plan % 10;
+    if (level == 2 || level == 3) return bus == 1 || bus == 2;
+    return level >= 4 && level <= 8 && bus >= 0 && bus <= 4;
+}
+
+// Tens: survey, identify, route, DPCD, EDID, training, BIST, mirror.
+// Units: inherited, GENI, GPIO, GENI PHY-first, GPIO PHY-first.
+// Zero preserves automatic discovery on the original path before SE3.
+static bool beginTrial(unsigned plan, bool hostReady) {
+    const uint32_t sequence = gDp.discovery.sequence + 1u;
+    gDp.trial = plan;
+    gDp.evidence = {};
+    gDp.discovery = {};
+    auto &d = gDp.discovery;
+    d.sequence = sequence;
+    d.notice = gDp.altNotifyCount;
+    d.orientation = gDp.orientation;
+    const unsigned level = plan / 10, path = plan % 10;
+    if (!plan || (!path && level >= 4)) return true;
+    if (!auxRouteCurrent()) {
+        gDp.stage = -2;
+        gDp.lastErr = -19;
+        return false;
+    }
+    // A manual switch trial runs before the normal PHY/CDC handoff.
+    // Apply the same live USB-session check before touching the switch.
+    if (level >= 2 && !hostReady && (!tb710fu_cdc_usb_session || tb710fu_cdc_usb_session())) {
+        gDp.stage = -2;
+        gDp.lastErr = -16;
+        return false;
+    }
+    d.switchAttempted = level >= 3;
+    d.switchResult = tb710fu_dp_aux_run(gDp.orientation == 1, auxRouteCurrent,
+                                        level < 3 ? level : 3, path == 2 || path == 4);
+    gDp.evidence.busResult = tb710fu_dp_aux_status();
+    gDp.auxClaimed = d.switchResult == 1 || d.switchResult < 0;
+    if (d.switchResult != (level < 3 ? 2 : 1) || !routeCurrent()) {
+        gDp.stage = -2;
+        gDp.lastErr = -19;
+        return false;
+    }
+    return level > 3;
+}
+
+static void recordTrial() {
+    auto &e = gDp.evidence;
+    if (!gDp.discovery.sequence || e.stopped) return;
+    e.stage = gDp.stage;
+    e.error = gDp.lastErr;
+    e.hw = gDp.hwVersion;
+    e.phy = unsigned(DpPhy::gPhy.auxReady) | (unsigned(DpPhy::gPhy.pllReady) << 1);
+    if (gDp.mapped && DpPhy::gPhy.auxReady && routeCurrent()) {
+        e.auxCtrl = rd(kAux + kRegAuxCtrl);
+        e.auxPhy = rd(kAux + kRegAuxPhyIntSt);
+        DpPhy::readAuxConfig(e.phyCfg);
+    }
+    e.lanes = gDp.trainedLanes;
+    e.rate = gDp.trainedRateMbps;
+    e.display = unsigned(gDp.bistActive) | (unsigned(gDp.scanoutActive) << 1);
+    e.frames = DpScanout::frameCount();
+    e.edid = unsigned(gDp.edidValid);
+    e.width = gDp.mode.hActive;
+    e.height = gDp.mode.vActive;
+    e.hz = gDp.mode.refreshHz;
+    memcpy(e.caps, gDp.dpcd, sizeof(e.caps));
+    e.finished = true;
+}
+
 static void stopLocked() {
+    recordTrial();
+    gDp.evidence.stopped = true;
     DpScanout::stop();
     // A failed map, rail vote or AUX setup does not authorize controller I/O.
     if (gDp.mapped && DpPhy::gPhy.auxReady) {
@@ -963,17 +1092,12 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
             return;
         }
     }
-    if (!initAux(reverse, dpOnly4Lane)) {
+    if (!initAux(reverse, dpOnly4Lane, gDp.trial % 10 >= 3)) {
         gDp.stage = -2;
         gDp.lastErr = -19;
         return;
     }
     gDp.stage = 1;
-    const uint32_t sequence = gDp.discovery.sequence + 1u;
-    gDp.discovery = {};
-    gDp.discovery.sequence = sequence;
-    gDp.discovery.notice = gDp.altNotifyCount;
-    gDp.discovery.orientation = gDp.orientation;
 
     int dpcdResult = 0;
     bool timeoutsOnly = false;
@@ -1022,11 +1146,12 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
     // One native SE3 lease per failed discovery. A silent controller, an
     // AUX reply, or a stale cable must never cause us to reroute SBU.
     auto &sample = gDp.discovery;
-    if (discovery < 0 && dpcdResult == -60 && timeoutsOnly && !gDp.auxClaimed &&
+    if (!gDp.trial && discovery < 0 && dpcdResult == -60 && timeoutsOnly && !gDp.auxClaimed &&
         sample.reads && sample.probes && sample.timeouts == sample.reads + sample.probes &&
         auxRouteCurrent()) {
         sample.switchAttempted = true;
         sample.switchResult = tb710fu_dp_aux_claim(reverse, auxRouteCurrent);
+        gDp.evidence.busResult = tb710fu_dp_aux_status();
         // A failed transfer may still have changed hardware. Retain ownership
         // until the switch and any borrowed FIFO settings have been restored.
         gDp.auxClaimed = sample.switchResult != 0;
@@ -1049,6 +1174,7 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
             memcpy(gDp.dpcd, extended, sizeof(extended));
         if (!routeCurrent()) return;
     }
+    if (gDp.trial / 10 == 4) return;
     uint8_t extension[128] = {};
     gDp.edidValid = readEdidBlock(0u, gDp.edid);
     if (!gDp.edidValid) {
@@ -1058,6 +1184,7 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
     }
     const bool haveCta = gDp.edid[126] && readEdidBlock(128u, extension);
     gDp.stage = 3;
+    if (gDp.trial / 10 == 5) return;
 
     uint32_t maxLanes = gDp.dpcd[2] & 0x1fu;
     if (maxLanes != 1u && maxLanes != 2u && maxLanes != 4u) {
@@ -1082,6 +1209,7 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
             trained = true;
             break;
         }
+        gDp.evidence.training[rate == 5400 ? 0 : rate == 2700 ? 1 : 2].error = gDp.lastErr;
     }
     if (!trained) {
         gDp.stage = -4;
@@ -1096,7 +1224,10 @@ static void runBringupLocked(uint8_t lanes, bool hostReady) {
            gDp.trainedLanes, gDp.trainedRateMbps, gDp.monitorName,
            gDp.mode.hActive, gDp.mode.vActive, gDp.mode.refreshHz, gDp.edidValid ? 1 : 0);
 
-    if (gDp.bistWanted || gDp.scanoutWanted) {
+    if (gDp.trial) {
+        if (gDp.trial / 10 >= 7)
+            (void)configureVideoOutput(gDp.mode, gDp.trial / 10 == 7, gDp.trial / 10 == 8);
+    } else if (gDp.bistWanted || gDp.scanoutWanted) {
         (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
     }
 }
@@ -1153,6 +1284,7 @@ static void dpWorker(void *, wait_result_t) {
         gDp.hpdState = gRoute.hpd;
         gDp.hpdIrq = gRoute.irq;
         gDp.altNotifyCount = gRoute.count;
+        const unsigned trial = gRoute.trial;
         const bool retrain = gRoute.retrain;
         const bool checkActiveLink = gRoute.checkActiveLink;
         gRoute.checkActiveLink = false;
@@ -1171,20 +1303,22 @@ static void dpWorker(void *, wait_result_t) {
             IOLockUnlock(gDp.lock);
             continue;
         } else if (retryScanout) {
-            if (gDp.stage == 4 && gDp.lastErr == -121 && gDp.scanoutWanted &&
+            if ((!trial || trial / 10 == 8) && gDp.stage == 4 && gDp.lastErr == -121 && gDp.scanoutWanted &&
                 !gDp.scanoutActive && !gDp.bistWanted)
                 (void)configureVideoOutput(gDp.mode, false, true);
         } else if (retrain || gDp.stage < 4) {
             if (gDp.stage || DpPhy::gPhy.rail || gDp.auxClaimed) stopLocked();
-            if (!gDp.auxClaimed) runBringupLocked(lanes, hostReady);
-            if (gDp.stage < 0 || (gDp.auxClaimed && !routeCurrent())) {
+            if (!gDp.auxClaimed && beginTrial(trial, hostReady)) runBringupLocked(lanes, hostReady);
+            recordTrial();
+            if (gDp.stage < 0 || (trial && (trial / 10 <= 6 || gDp.lastErr)) ||
+                (gDp.auxClaimed && !routeCurrent())) {
                 const int stage = gDp.stage, error = gDp.lastErr;
                 stopLocked();
                 if (stage < 0) gDp.stage = stage;
                 gDp.lastErr = error;
             }
-        } else if (gDp.bistWanted != gDp.bistActive ||
-                   (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive)) {
+        } else if (!trial && (gDp.bistWanted != gDp.bistActive ||
+                   (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
             (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
         }
         IOLockUnlock(gDp.lock);
@@ -1273,9 +1407,90 @@ static int dpWcdStatusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_
     IOLockLock(gDp.lock);
     const auto &d = gDp.discovery;
     snprintf(buf, sizeof(buf),
-             "transport=geni-se3 auto=1 seq=%u orient=%u tried=%u result=%d held=%u reason=%s",
+             "transport=%s auto=%u seq=%u orient=%u tried=%u result=%d held=%u reason=%s",
+             gDp.trial % 10 == 2 || gDp.trial % 10 == 4 ? "gpio" :
+             (gDp.trial >= 40 && !(gDp.trial % 10)) ? "inherited" : "geni-se3", unsigned(!gDp.trial),
              d.sequence, d.orientation, unsigned(d.switchAttempted), d.switchResult,
-             unsigned(gDp.auxClaimed), d.switchAttempted ? tb710fu_dp_aux_status() : "none");
+             unsigned(gDp.auxClaimed), gDp.evidence.busResult ? tb710fu_dp_aux_status() : "none");
+    IOLockUnlock(gDp.lock);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+static int dpTrialSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    IOLockLock(gRoute.lock);
+    int plan = int(gRoute.trial);
+    const unsigned notice = gRoute.count;
+    IOLockUnlock(gRoute.lock);
+    int err = sysctl_handle_int(oid, &plan, 0, req);
+    if (err || !req->newptr) return err;
+    if (!validTrial(plan)) return EINVAL;
+    IOLockLock(gRoute.lock);
+    if (plan && (!gRoute.hpd || gRoute.count != notice || gRoute.panPending || gRoute.suspended ||
+                 !altmode_dp_lanes(gRoute.svid, gRoute.orientation, gRoute.mux, gRoute.pin))) {
+        err = ENXIO;
+    } else {
+        gRoute.trial = unsigned(plan);
+        queueLocked(true);
+    }
+    IOLockUnlock(gRoute.lock);
+    return err;
+}
+
+static int dpBusSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    char buf[1024];
+    IOLockLock(gDp.lock);
+    const unsigned seq = gDp.discovery.sequence;
+    const int n = snprintf(buf, sizeof(buf), "seq=%u ", seq);
+    if (gDp.evidence.busResult)
+        tb710fu_dp_aux_report(buf + n, unsigned(sizeof(buf) - n));
+    else snprintf(buf + n, sizeof(buf) - n, "bus=untouched");
+    IOLockUnlock(gDp.lock);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+static int dpEvidenceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req) {
+    char buf[1152];
+    IOLockLock(gDp.lock);
+    const auto &e = gDp.evidence;
+    const auto &d = gDp.discovery;
+    const auto *c = e.caps;
+    int used = snprintf(buf, sizeof(buf),
+        "seq=%u cnt=%u orient=%u plan=%u done=%u stopped=%u stage=%d err=%d bus=%s held=%u "
+        "hw=%x phy=%x ctrl=%x phy_irq=%x pd_cfg1_cfg2_mask=%x/%x/%x/%x "
+        "caps=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x "
+        "edid=%u mode=%ux%u@%u blocks=%s/%s offset=%u rc=%d "
+        "link=%ux%u bist=%u scanout=%u frames=%u events=%u dropped=%u",
+        d.sequence, d.notice, d.orientation, gDp.trial, unsigned(e.finished), unsigned(e.stopped),
+        e.stage, e.error, e.busResult ? e.busResult : "untouched", unsigned(gDp.auxClaimed),
+        e.hw, e.phy, e.auxCtrl, e.auxPhy, e.phyCfg[0], e.phyCfg[1], e.phyCfg[2], e.phyCfg[3],
+        c[0],c[1],c[2],c[3],c[4],c[5],c[6],c[7],c[8],c[9],c[10],c[11],c[12],c[13],c[14],c[15],
+        e.edid, e.width, e.height, e.hz, e.edidResult[0] ? e.edidResult[0] : "-",
+        e.edidResult[1] ? e.edidResult[1] : "-", e.edidPos, e.edidRc,
+        e.lanes, e.rate, e.display & 1u, e.display >> 1,
+        e.frames, e.events, e.dropped);
+    for (const auto &t : e.training) {
+        if (!t.rate || unsigned(used) >= sizeof(buf)) continue;
+        used += snprintf(buf + used, sizeof(buf) - used,
+            " rate=%ux%u,cr=%u,eq=%u,st=%02x%02x%02x%02x%02x%02x,err=%d",
+            t.lanes, t.rate, t.cr, t.eq, t.status[0], t.status[1], t.status[2],
+            t.status[3], t.status[4], t.status[5], t.error);
+    }
+    IOLockUnlock(gDp.lock);
+    return sysctl_handle_string(oid, buf, sizeof(buf), req);
+}
+
+static int dpTraceSysctl(struct sysctl_oid *oid, void *, int page, struct sysctl_req *req) {
+    // One event per AUX request, in wire order. No EDID payloads.
+    char buf[1152];
+    IOLockLock(gDp.lock);
+    const unsigned start = unsigned(page) * kTraceRows;
+    int used = snprintf(buf, sizeof(buf), "seq=%u start=%u", gDp.discovery.sequence, start);
+    for (unsigned i = start; i < start + kTraceRows && i < gDp.evidence.events; ++i) {
+        const auto &x = gTrace[i];
+        if (unsigned(used) >= sizeof(buf)) break;
+        used += snprintf(buf + used, sizeof(buf) - used, " %c%x/%u/%x",
+                         "wrWR"[x.op], x.address, x.len, x.irq);
+    }
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);
 }
@@ -1324,6 +1539,30 @@ static void start() {
     gDpWcdStatusOid.oid_fmt = "A";
     gDpWcdStatusOid.oid_version = SYSCTL_OID_VERSION;
     sysctl_register_oid(&gDpWcdStatusOid);
+
+    // Trial selection changes routing. Keep writes privileged, expose
+    // snapshots as read-only data, and serialize all MMIO in dpWorker.
+    auto publish = [](struct sysctl_oid &entry, const char *name, auto handler, int page, bool trial) {
+        entry.oid_parent = &sysctl__kern_children;
+        entry.oid_number = OID_AUTO;
+        entry.oid_kind = int((trial ? CTLTYPE_INT | CTLFLAG_RW : CTLTYPE_STRING | CTLFLAG_RD) |
+                             CTLFLAG_KERN | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        entry.oid_name = name;
+        entry.oid_arg2 = page;
+        entry.oid_handler = handler;
+        entry.oid_fmt = trial ? "I" : "A";
+        entry.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&entry);
+    };
+    publish(gDpTrialOid, "tb710fu_dp_trial", dpTrialSysctl, 0, true);
+    publish(gDpEvidenceOid, "tb710fu_dp_evidence", dpEvidenceSysctl, 0, false);
+    publish(gDpBusOid, "tb710fu_dp_bus", dpBusSysctl, 0, false);
+    static const char *const names[kTracePages] = {
+        "tb710fu_dp_trace0", "tb710fu_dp_trace1", "tb710fu_dp_trace2", "tb710fu_dp_trace3",
+        "tb710fu_dp_trace4", "tb710fu_dp_trace5", "tb710fu_dp_trace6", "tb710fu_dp_trace7"
+    };
+    for (unsigned i = 0; i < kTracePages; ++i)
+        publish(gDpTraceOid[i], names[i], dpTraceSysctl, int(i), false);
 
     gDpBistOid.oid_parent = &sysctl__kern_children;
     gDpBistOid.oid_number = OID_AUTO;

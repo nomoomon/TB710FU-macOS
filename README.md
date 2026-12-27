@@ -6,7 +6,7 @@ Experimental board support for the Lenovo TB710FU (Snapdragon 8 Gen 3, Adreno 75
 
 The board uses [UniXNU](https://github.com/UniXNU/UniXNU) and the [TB710FU port](https://github.com/limingerf/UniXNU-tb710fu/tree/4c507c15b5932aa0f6319bbe3704688d684a1dbd). Framework and driver pins are recorded in `upstream.lock.json`, `feeds.toml` and `unixnu.lock`. The public tree contains only local changes and build support. Local test fixtures that refer to prior packages are excluded. Additional device work draws on the OnePlus, OPPO and Xiaomi ports. Original notices are retained in the corresponding files, including [OnePlusKeyStore](package/LICENSE.OnePlusKeyStore), [QcomUcsi](https://github.com/limingerf/UniXNU-tb710fu/blob/4c507c15b5932aa0f6319bbe3704688d684a1dbd/package/Tb710fuPower/LICENSE.QcomUcsi), [UniXNU](patches/xnu/platform/UniXNU-LICENSE) and [Apple Public Source License](LICENSES/APSL-2.0.txt).
 
-Run `python3 .github/verify-source.py` on a clean checkout. It fetches the pinned upstream archive, restores the 799 unmodified files (including the sensor pack and policy inputs), applies three source diffs to upstream files, then checks every board file against [.github/board-inputs.json](.github/board-inputs.json). Use the manifest for the checked-in revision before editing sources.
+Run `python3 .github/verify-source.py` on a clean checkout. It fetches the pinned upstream archive, restores the 787 unmodified files (including the sensor pack and policy inputs), applies three source diffs to upstream files, then checks every board file against [.github/board-inputs.json](.github/board-inputs.json). Use the manifest for the checked-in revision before editing sources.
 
 ## Manual builds
 

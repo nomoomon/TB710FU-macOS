@@ -1520,7 +1520,9 @@ static void test_pogo_gestures(void)
     CHECK_EQ(tb710fu_hid_pogo_mouse_report(7, -1, 2, -3, 4, report, sizeof(report)), 5u);
     CHECK(report[0] == 3 && report[1] == 255 && report[2] == 2 && report[3] == 253 && report[4] == 4);
 
-#define STEP(n) pogo_motion_step(&pad, (n), id, x, y, all, 150, 0)
+    const uint32_t defaults = pogo_pack_options(all, 150, 22);
+    const uint32_t noGestures = pogo_pack_options(0, 150, 22);
+#define STEP(n) pogo_motion_step(&pad, (n), id, x, y, defaults, 0)
     CHECK(!STEP(1).claimed && !pad.count);
     CHECK(!STEP(2).claimed);
     CHECK(!STEP(1).claimed && pad.mode == POGO_UNTIL_UP);
@@ -1530,7 +1532,7 @@ static void test_pogo_gestures(void)
     CHECK(STEP(2).claimed);
     CHECK(!STEP(0).claimed && !pad.count);
     (void)STEP(2);
-    CHECK(!pogo_motion_step(&pad, 1, id + 1, x + 1, y + 1, all, 150, 0).claimed);
+    CHECK(!pogo_motion_step(&pad, 1, id + 1, x + 1, y + 1, defaults, 0).claimed);
     CHECK(STEP(1).claimed);
     (void)STEP(0);
     (void)STEP(2);
@@ -1541,9 +1543,9 @@ static void test_pogo_gestures(void)
     x[0] = 400; x[1] = 600; y[0] = y[1] = 500;
     (void)STEP(2);
     x[0] -= 95; x[1] += 95;
-    CHECK(!pogo_motion_step(&pad, 2, id, x, y, 0, 150, 0).claimed);
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, noGestures, 0).claimed);
     x[1]++;
-    d = pogo_motion_step(&pad, 2, id, x, y, 0, 150, 0);
+    d = pogo_motion_step(&pad, 2, id, x, y, noGestures, 0);
     CHECK(d.claimed && !d.pan && !d.wheel && !d.zoom);
     (void)STEP(0);
     x[0] = 400; x[1] = 600;
@@ -1596,13 +1598,61 @@ static void test_pogo_gestures(void)
     pogo_motion_reset(&pad);
     (void)STEP(3);
     y[0] -= 180; y[1] -= 180; y[2] -= 180;
-    CHECK(!pogo_motion_step(&pad, 3, id, x, y, POGO_FOUR_Y, 150, 0).swipeY);
+    CHECK(!pogo_motion_step(&pad, 3, id, x, y, pogo_pack_options(POGO_FOUR_Y, 150, 22), 0).swipeY);
     (void)STEP(0);
     (void)STEP(2);
     y[0] -= 60; y[1] -= 60;
-    CHECK(!pogo_motion_step(&pad, 2, id, x, y, all, 150, 1).wheel);
+    CHECK(!pogo_motion_step(&pad, 2, id, x, y, defaults, 1).wheel);
     CHECK(pad.mode == POGO_UNTIL_UP);
 #undef STEP
+}
+
+static void test_pogo_scroll_speed(void)
+{
+    struct tb710fu_pogo_motion pad = {0};
+    const int8_t id[] = {1, 2, 3};
+    int32_t x[] = {1000, 1200, 1400}, y[] = {1000, 1000, 1000};
+    struct tb710fu_pogo_delta d;
+    (void)pogo_motion_step(&pad, 2, id, x, y, 0, 0);
+    y[0] -= 28; y[1] -= 28;
+    CHECK(pogo_motion_step(&pad, 2, id, x, y, 0, 0).wheel == 1);
+    (void)pogo_motion_step(&pad, 0, id, x, y, 0, 0);
+#define SCROLL(n, px) pogo_motion_step(&pad, (n), id, x, y, pogo_pack_options(POGO_THREE_X, 150, (px)), 0)
+    (void)SCROLL(2, 30);
+    x[0] += 28; x[1] += 28; y[0] -= 28; y[1] -= 28;
+    d = SCROLL(2, 30);
+    CHECK(d.claimed && !d.pan && !d.wheel);
+    x[0] += 10; x[1] += 10; y[0] -= 10; y[1] -= 10;
+    d = SCROLL(2, 30);
+    CHECK(d.pan == 1 && d.wheel == 1);
+    y[0] -= 37; y[1] -= 37;
+    CHECK(!SCROLL(2, 30).wheel);
+    CHECK(!SCROLL(2, 10).wheel);  // 37/38 of a tick becomes 12/13, not two ticks.
+    y[0] += 24; y[1] += 24;
+    CHECK(!SCROLL(2, 10).wheel);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -1);
+    y[0] += 12; y[1] += 12;
+    CHECK(!SCROLL(2, 10).wheel);
+    (void)SCROLL(0, 10);
+    (void)SCROLL(2, 10);
+    y[0] += 27; y[1] += 27;
+    CHECK(!SCROLL(2, 10).claimed);
+    y[0]++; y[1]++;
+    CHECK(SCROLL(2, 10).wheel == -2);  // new contact, no old remainder
+    x[0] -= 450; x[1] -= 450; y[0] -= 450; y[1] -= 450;
+    d = SCROLL(2, 8);
+    CHECK(d.pan == -45 && d.wheel == 44);
+    x[0] += 451; x[1] += 451;
+    d = SCROLL(2, 8);
+    CHECK(d.claimed && !d.pan && !d.wheel && pad.mode == POGO_UNTIL_UP);
+    (void)SCROLL(0, 8);
+    (void)SCROLL(3, 30);
+    for (unsigned i = 0; i < 3; ++i) x[i] += 149;
+    CHECK(!SCROLL(3, 30).swipeX);
+    for (unsigned i = 0; i < 3; ++i) x[i]++;
+    CHECK(SCROLL(3, 10).swipeX == 1);
+#undef SCROLL
 }
 
 int main(void)
@@ -1614,6 +1664,7 @@ int main(void)
     test_tracker();
     test_hid();
     test_pogo_gestures();
+    test_pogo_scroll_speed();
     test_input_bootargs();
     test_spmi_and_keys();
     test_firmware();

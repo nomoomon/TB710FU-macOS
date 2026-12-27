@@ -18,8 +18,10 @@ HARNESS = r"""
 @DIAG@
 static struct {
     int stage, lastErr;
+    unsigned trial;
     uint32_t hwVersion, altNotifyCount, orientation;
     AuxDiscovery discovery;
+    struct { const char *busResult; } evidence;
     uint8_t dpcd[16];
     bool auxClaimed;
     bool lock;
@@ -28,6 +30,7 @@ namespace DpPhy { static struct { bool auxReady; } gPhy = {true}; }
 static bool routeCurrent() { return true; }
 static bool auxRouteCurrent() { return true; }
 static int tb710fu_dp_aux_claim(uint32_t, bool (*)()) { assert(false); return 0; }
+static const char *tb710fu_dp_aux_status() { assert(false); return "unused"; }
 static int attempts, delays, first, last, probes, sleeps;
 static void IOLockUnlock(bool held) { assert(held); gDp.lock = false; }
 static void IOLockLock(bool held) { assert(!held); gDp.lock = true; }
@@ -110,9 +113,10 @@ static bool clockStuck;
 static void barrier() {
     if (!clockStuck) cc[0x81bc/4] = 0;  // RCGR update completes
 }
+static bool phyFirst;
 static void IODelay(unsigned us) {
     if (ctrl[0x14/4]) {
-        assert(ctrl[0x14/4] == 5 && ctrl[0x10/4] == 0 && ctrl[0x230/4] == 1);
+        assert(ctrl[0x14/4] == 5 && ctrl[0x10/4] == 0 && ctrl[0x230/4] == unsigned(!phyFirst));
         assert((cc[0x8058/4] & 1) && !qmp[0x2a18/4] && !qmp[0x2a24/4]);
         assert(us == 1000);
         ++pulses;
@@ -146,11 +150,15 @@ int main() {
     clockStuck = false;
     gDp.dp.va = ctrl;
     ctrl[0] = 0x10050001;
-    for (int reverse = 0; reverse < 2; ++reverse) {
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        const bool reverse = variant & 1;
+        phyFirst = variant >= 2;
+        ctrl[0x230/4] = 0;
         Usb3Phy::state.reverse = reverse;
         elapsed = pulses = 0;
         qmp[0x2a18/4] = qmp[0x2a24/4] = 0;
-        assert(initAux(reverse, false));
+        assert(initAux(reverse, false, phyFirst));
+        assert(ctrl[0x230/4] == 1);
         assert(gDp.hwVersion == ctrl[0] && pulses == 1 && elapsed == 3100);
         assert(!ctrl[0x14/4] && phy.auxReady && phy.reverse == reverse);
         assert(qmp[0x2a18/4] == 0x67 && qmp[0x2a24/4] == 0x13);
@@ -164,7 +172,7 @@ int main() {
         code = code.replace("@REGS@", dp[dp.index("constexpr uint32_t kAhb"):dp.index("struct ModeTiming")])
         code = code.replace("@INIT@", dp[dp.index("static inline uint32_t rd("):dp.index("static int auxTransferOnce(")])
         bringup = dp[dp.index("static void runBringupLocked("):dp.index("int dpcdResult = 0;")]
-        self.assertIn("if (!initAux(reverse, dpOnly4Lane))", bringup)
+        self.assertIn("if (!initAux(reverse, dpOnly4Lane, gDp.trial % 10 >= 3))", bringup)
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "dp_phy_reset.cpp"
             exe = src.with_suffix(".exe")
@@ -181,6 +189,9 @@ int main() {
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
+static struct {
+    struct { const char *edidResult[2]; unsigned edidPos; int edidRc; } evidence;
+} gDp;
 static uint8_t rom[256], pointer;
 static unsigned seeks, reads, delays;
 static bool lost, detached;
@@ -218,8 +229,14 @@ int main() {
     assert(reads == 17 && seeks == 17);
     rom[255] = 1;
     assert(!readEdidBlock(128, block));
+    auto &e = gDp.evidence;
+    assert(!strcmp(e.edidResult[0], "ok") && !strcmp(e.edidResult[1], "checksum"));
+    assert(e.edidPos == 240 && e.edidRc == 16);
+    rom[0] = 0x42;
+    assert(!readEdidBlock(0, block) && !strcmp(e.edidResult[0], "header"));
     detached = true;
     assert(!readEdidBlock(0, block) && delays == 1);
+    assert(!strcmp(e.edidResult[0], "transfer") && e.edidPos == 0 && e.edidRc == -19);
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,7 +256,7 @@ int main() {
             src = Path(tmp) / "dp_aux.cpp"
             exe = Path(tmp) / ("dp_aux.exe" if os.name == "nt" else "dp_aux")
             delay = dp[dp.index("static unsigned trainingDelayUs("):dp.index("static bool trainLink(")]
-            diag = dp[dp.index("struct AuxDiscovery {"):dp.index("struct State {")]
+            diag = dp[dp.index("struct AuxDiscovery {"):dp.index("// One trial per hotplug")]
             src.write_text(HARNESS.replace("@DIAG@", diag).replace("@READ@", read)
                            .replace("@DISCOVER@", discover).replace("@DELAY@", delay),
                            encoding="utf-8")

@@ -40,6 +40,7 @@ static uint8_t revision[64];
 static void cable(uint8_t orientation = 1, uint8_t hpd = 1, uint8_t irq = 0) {
     notify(0, orientation, kAltmodeMuxDp4Ln, QCOM_ALTMODE_DP_SVID, 3, hpd, irq);
 }
+static uint32_t (*tb710fu_cdc_usb_session)();
 // Mock only the transport here. test_tb710fu_dp_wcd also links the real one.
 static int tb710fu_dp_aux_claim(uint32_t reverse, bool (*current)()) {
     assert(hardware.held && !events.held && !gDp.auxClaimed && current());
@@ -54,12 +55,14 @@ static bool tb710fu_dp_aux_restore() {
     return restored;
 }
 static const char *tb710fu_dp_aux_status() { return "mock"; }
+static int tb710fu_dp_aux_run(uint32_t, bool (*)(), unsigned, bool) { assert(false); return 0; }
 static void tb710fu_cdc_reclaim_from_host() {
     assert(stopped && (!claims || !result || restores));
     ++returns;
 }
 namespace DpPhy {
 static struct { bool rail, auxReady, pllReady, dpOnly4Lane; } gPhy;
+static void readAuxConfig(uint32_t *p) { p[1] = 0x13; }
 static void powerOff() { assert(!gPhy.auxReady || stopped); gPhy = {}; }
 }
 namespace DpScanout {
@@ -122,6 +125,7 @@ static void wr(uint32_t reg, uint32_t value) {
 static uint32_t rd(uint32_t reg) {
     assert(!stopped && !teardownOnly && hardware.held && !events.held);
     if (reg == kAux + kRegAuxCtrl) return auxControl;
+    if (reg == kAux + kRegAuxPhyIntSt) return 0;
     if (reg == kAux + kRegAuxData) return uint32_t(revision[transfers-1]) << 8;
     assert(reg == kAhb + kRegIntrStatus);
     return status[transfers-1];
@@ -155,7 +159,8 @@ static void IODelay(unsigned us) {
 @STABLE@
 @STOP@
 static void runBringupLocked(uint8_t lanes, bool hostReady) {
-    assert(hardware.held && lanes == (hostReady ? 2 : 4) && !gDp.auxClaimed);
+    assert(hardware.held && lanes == (hostReady ? 2 : 4));
+    assert(gDp.auxClaimed == (gDp.trial >= 40 && gDp.trial % 10 != 0));
     ++starts;
     [[maybe_unused]] const bool reverse = gDp.orientation == 1;
     gDp.mapped = true;
@@ -311,6 +316,7 @@ static void ackTests() {
     assert(starts == 2 && transfers == 8 && gDp.orientation == 1 && gDp.stage == 4);
 }
 int main() {
+    assert(validTrial(0) && validTrial(10) && validTrial(82) && !validTrial(15) && !validTrial(-1));
     ackTests();
     reset(); wcdStatus("transport=geni-se3 auto=1 seq=0 orient=0 tried=0 result=0 held=0 reason=none");
     // The powered adapter is slow to answer. Its first ACK has a zero REV,
@@ -586,8 +592,8 @@ class AuxRouteTest(unittest.TestCase):
         code = code.replace("@STABLE@", part("static bool eqDone(", "static void extractAdjust(") +
                             part("static bool activeLinkStable(", "static void dpWorker("))
         code = code.replace("@STATUS@", part("static int dpStatusSysctl(", "static int dpScanoutSysctl("))
-        code = code.replace("@TRIAL@", part("static int dpWcdStatusSysctl(", "static void start("))
-        code = code.replace("@STOP@", part("static void stopLocked()", "static void setHostReady(")
+        code = code.replace("@TRIAL@", part("static int dpWcdStatusSysctl(", "static int dpTrialSysctl("))
+        code = code.replace("@STOP@", part("static bool validTrial(", "static void setHostReady(")
                             .replace('strlcpy(gDp.monitorName, "none", sizeof(gDp.monitorName));',
                                      'strcpy(gDp.monitorName, "none");'))
         code = code.replace("@DISCOVER@", part("gDp.stage = 1;", "uint8_t extension["))

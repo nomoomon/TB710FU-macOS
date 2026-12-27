@@ -41,7 +41,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
-          echo "dabfb3245f4bac89bf6d293cfd07585adaad7a62bec4d060974c3b5ee7aa2d6b  .github/board-inputs.json" | shasum -a 256 -c -
+          echo "aa31fa77f848befb20df1a445f699a94962d8f2dd114fc69ad22c46031fb92b3  .github/board-inputs.json" | shasum -a 256 -c -
           python3 .github/verify-source.py
       - name: Stage the device's locked XnuPrelink before framework module resolution
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -244,7 +244,7 @@ jobs:
                       'Tb710fuKeybag.o' not in report['objects_sha256']):
                       raise SystemExit('Software keybag integration not verified')
               if component == 'macos27-services':
-                  report['board_source_sha256'] = 'ecb9c858f3963e483ace30f88daa1db496b88adda6a00cf26ea8198fe80f3408'
+                  report['board_source_sha256'] = 'c77d4c83ea77129d63d387d0101b6bdbbe2a240256e4c9dc77ee528467dd78e5'
                   (reports / (component + '.json')).write_text(json.dumps(report, indent=2) + chr(10))
               else:
                   shutil.copyfile(source, reports / (component + '.json'))
@@ -315,7 +315,7 @@ jobs:
       - name: Verify and build matching Touch Control and widget
         run: |
           set -euo pipefail
-          echo "dabfb3245f4bac89bf6d293cfd07585adaad7a62bec4d060974c3b5ee7aa2d6b  .github/board-inputs.json" | shasum -a 256 -c -
+          echo "aa31fa77f848befb20df1a445f699a94962d8f2dd114fc69ad22c46031fb92b3  .github/board-inputs.json" | shasum -a 256 -c -
           python3 .github/verify-source.py
           mkdir -p out/touch
           export OPD_CODESIGN_ID=-
