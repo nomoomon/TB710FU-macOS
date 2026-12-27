@@ -1,0 +1,21 @@
+Subject: wifi: ath12k: keep the HE receive encoding for WCN7850 2.4 GHz MCS 12
+
+The TB710FU reports HE MCS 12 on channel 1. Returning early leaves
+RX_ENC_LEGACY with index 12, which fails the mac80211 legacy rate check.
+Limit the reported index to the highest representable HE rate and let the
+normal HE path fill in NSS, guard interval and bandwidth.
+
+Related upstream ath11k fix: 12b09e478aa7459b7893a695ef77682202f2da83
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -1231,3 +1231,7 @@ static void ath12k_dp_rx_h_rate(struct ath12k_pdev_dp *dp_pdev,
+-	case RX_MSDU_START_PKT_TYPE_11AX:
+-		rx_status->rate_idx = rate_mcs;
+-		if (rate_mcs > ATH12K_HE_MCS_MAX) {
++	case RX_MSDU_START_PKT_TYPE_11AX:
++		/* WCN7850 can report HE MCS 12 on 2.4 GHz. Limit only the
++		 * RX rate metadata, keeping the frame on the HE path. */
++		if (rx_status->band == NL80211_BAND_2GHZ && rate_mcs == 12)
++			rate_mcs = ATH12K_HE_MCS_MAX;
++		rx_status->rate_idx = rate_mcs;
++		if (rate_mcs > ATH12K_HE_MCS_MAX) {

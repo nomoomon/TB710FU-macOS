@@ -1,0 +1,350 @@
+name: TB710FU macOS 27 kernel
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Prelink builds the native kernel and the strict macOS fileset in one job
+        type: choice
+        options: [prelink, touch-control, native, ufs-source, ufs-bridges, ufs-integrated]
+        default: prelink
+      recipient:
+        description: Public RSA X.509 certificate in single-line base64 DER
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: tb710fu-macos-cloud
+  cancel-in-progress: false
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+defaults:
+  run:
+    shell: bash
+    working-directory: /private/tmp/tb710fu-ci
+jobs:
+  kernel:
+    if: inputs.stage != 'touch-control'
+    runs-on: macos-26
+    env:
+      TB710FU_AKS_KEYBAG_SOURCE: /private/tmp/tb710fu-ci/.work/AppleKeyStoreState
+    timeout-minutes: 90
+    steps:
+      - name: Check out the board sources
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify board sources and restore pinned inputs
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          echo "dabfb3245f4bac89bf6d293cfd07585adaad7a62bec4d060974c3b5ee7aa2d6b  .github/board-inputs.json" | shasum -a 256 -c -
+          python3 .github/verify-source.py
+      - name: Stage the device's locked XnuPrelink before framework module resolution
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/XnuPrelink
+          ref: c9082c97af3e5445dbce5e1739d24dfa225c0042
+          fetch-depth: 0
+          path: kits/XnuPrelink
+          persist-credentials: false
+      - name: Check out the pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Check out the pinned AppleKeyStoreState sources for the local test target
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/AppleKeyStoreState
+          ref: f08daaacce161c5eb462c5fc29fc3aded248e1a9
+          path: .work/AppleKeyStoreState
+          persist-credentials: false
+      - name: Check out the pinned official Adreno740 R16 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
+          fetch-depth: 0
+          path: .work/Adreno740
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+      # XNU includes full source paths in __TEXT. Keep these short and stable
+      # without changing the board, compiler flags, kext set or layout checks.
+      - name: Stage checked sources under a short physical path
+        working-directory: ${{ github.workspace }}
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          src = Path.cwd()
+          dst = Path('/private/tmp/tb710fu-ci')
+          dst.mkdir(mode=0o700)
+          shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+          PY
+      - name: Check XnuPrelink against the committed device lock
+        run: |
+          set -euo pipefail
+          test "$(git -C kits/XnuPrelink rev-parse HEAD)" = "$(python3 -c "import json; print(json.load(open('upstream.lock.json'))['xnu_prelink']['commit'])")"
+          test -z "$(git -C kits/XnuPrelink status --porcelain)"
+          test "$(git -C .work/Adreno740 rev-parse HEAD)" = "0bd6c5e4528833401bd635224862c3f111587866"
+          test -z "$(git -C .work/Adreno740 status --porcelain)"
+          python3 - <<'PY'
+          import json, tomllib
+          from pathlib import Path
+          lock = json.loads(Path('upstream.lock.json').read_text())
+          feeds = {i['name']: i.get('commit') for i in tomllib.loads(Path('feeds.toml').read_text())['source']}
+          assert feeds['XnuPrelink'] == lock['xnu_prelink']['commit'] == "c9082c97af3e5445dbce5e1739d24dfa225c0042"
+          assert feeds['Tb710fuArmCpu'] == tomllib.loads(Path('unixnu.lock').read_text())['source']['Tb710fuArmCpu']['commit'] == "13a27d44b1693cfe9073af6ab6264f8a307eccf7"
+          assert lock['native_metal']['commit'] == "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911"
+          assert '-DXNU_ARM64_16K_PAGES=1' in Path('configs/tb710fu_macos_defconfig').read_text()
+          PY
+      - name: Validate macOS profile and source locks
+        run: python3 tools/ci_kernel.py configure
+      - name: Exercise the actual CDC protocol, hardware predicates and DWC3 core
+        run: |
+          set -euo pipefail
+          python3 scripts/check_usb_cdc_protocol.py
+          python3 scripts/check_usb_cdc_hardware.py
+          python3 scripts/check_usb_cdc_transport.py
+          python3 scripts/check_boot_mark_names.py
+      - name: Exercise the battery codec and USB-C port manager
+        run: |
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
+          "${RUNNER_TEMP}/tb710fu-ucsi-test"
+      - name: Install the official host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+      - name: Record the runner compiler identity
+        run: |
+          set -euo pipefail
+          {
+            echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+          } >> "$GITHUB_ENV"
+      - name: Compute the cloud-build cache identity
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+      - name: Initialize the pinned UFS and Adreno740 interface submodules
+        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+      - name: Check initial XNU build state
+        id: adopt
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}" --github-output "$GITHUB_OUTPUT"
+      - name: Refresh the device build scripts in the tree
+        run: |
+          set -euo pipefail
+          for tree in .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree; do
+            [ -d "$tree/scripts" ] || continue
+            cp -R scripts/. "$tree/scripts/"
+            find "$tree/scripts" -type d -name __pycache__ -prune -exec rm -rf {} +
+            shasum -a 256 "$tree/scripts/build-tb710fu-gop-display.py"
+          done
+      - name: Build and verify the native arm64e kernel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py native
+      - name: Verify compiled XNU object stamps
+        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+      # A patch series is authored against the tree the series itself produces,
+      # not against the pristine checkout: earlier patches shift line numbers and
+      # rewrite surrounding context. ci_kernel native applies the series, so the
+      # patched sources are exported here for authoring the next patch against
+      # the state the compiler actually saw.
+      - name: Export the patched sources for patch authoring
+        if: always()
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          out=.work/artifacts/patched-sources
+          mkdir -p "$out"
+          for rel in bsd/kern/bsd_init.c bsd/net/dlil.c bsd/dev/dtrace/sdt.c bsd/dev/dtrace/lockstat.c bsd/dev/arm/systemcalls.c; do
+            [ -f "$work/tree/.cache/xnu-work/$rel" ] && cp "$work/tree/.cache/xnu-work/$rel" "$out/$(basename "$rel")"
+          done
+          if ls "$out"/* >/dev/null 2>&1; then
+            sha256sum "$out"/* | tee "$out/SHA256SUMS"
+          fi
+      - name: Strictly prelink the native kernel from this job
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_kernel.py prelink
+      - name: Build TB710FU CoreAudio HAL speaker plugin
+        if: (inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated') && hashFiles('scripts/build-tb710fu-audio-hal.py') != ''
+        run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
+      - name: Compile the pinned TB710FU UFS source adapter
+        if: inputs.stage == 'ufs-source'
+        env:
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: '27.0'
+          UNIXNU_XNU_TARGET: macosx
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          adapter="$work/tree/build/tb710fu-ufs-adapter"
+          python3 scripts/build-tb710fu-ufs-adapter.py --tree "$work/tree" --framework .work/UniXNU
+          cp "$adapter/build-report.json" .work/artifacts/ufs-adapter-build.json
+          cp "$adapter/libTb710fuNativeUfs.a" .work/artifacts/
+          cp "$adapter/compile.log" .work/artifacts/ufs-adapter-compile.log
+          cp "$adapter/compile-command.json" .work/artifacts/ufs-adapter-compile-command.json
+          cp "$adapter/host-tests.json" .work/artifacts/ufs-adapter-host-tests.json
+          cat "$adapter/build-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the fileset with the production DarwinBoot parser
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
+          python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
+          [ -f "$work/tree/build/tb710fu-a750/build-report.json" ] && cp "$work/tree/build/tb710fu-a750/build-report.json" .work/artifacts/tb710fu-a750-build-report.json
+      - name: Confirm and retain the software keybag and device build reports
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json, shutil
+          work = Path(Path('.work/resolved-work.txt').read_text().strip())
+          reports = Path('.work/artifacts/components')
+          reports.mkdir(parents=True, exist_ok=True)
+          for component in ('macos27-services', 'source-storage', 'wifi', 'input', 'power', 'a750', 'gop-display', 'ufs-adapter'):
+              source = work / 'tree/build' / ('tb710fu-' + component) / 'build-report.json'
+              if not source.is_file() and component != 'macos27-services':
+                  print('No separate report for', component)
+                  continue
+              report = json.loads(source.read_text())
+              if component == 'macos27-services':
+                  pinned = json.loads(Path('manifests/applekeystore-state.lock.json').read_text())
+                  if (report.get('aks_revision') != pinned['commit'] or
+                      report.get('aks_source_sha256') != pinned['files'] or
+                      report.get('aks_generated_sha256') != 'db3fc3ac05ea331c4a0b48091b16ce6191e3f940714322d73475af57e79b13d1' or
+                      report.get('aks_keybag_header_sha256') != '748d9df92c8417c676c9f3a24f0b74c581755168ce750ade1c67e0892a9f780a' or
+                      'Tb710fuAksEC.o' not in report['objects_sha256'] or
+                      not report.get('aks_ec_provider_symbols') or
+                      report.get('aks_ec_source_sha256') != '73b4e3c1231da92eadecc057e510d1452746ff03e456bb4ebe387a54a984075c' or
+                      'Tb710fuKeybag.o' not in report['objects_sha256']):
+                      raise SystemExit('Software keybag integration not verified')
+              if component == 'macos27-services':
+                  report['board_source_sha256'] = 'ecb9c858f3963e483ace30f88daa1db496b88adda6a00cf26ea8198fe80f3408'
+                  (reports / (component + '.json')).write_text(json.dumps(report, indent=2) + chr(10))
+              else:
+                  shutil.copyfile(source, reports / (component + '.json'))
+          PY
+          work=$(cat .work/resolved-work.txt)
+          test -s "$work/kernel/kernel.macho"
+          test -s .work/artifacts/tb710fu-a750-build-report.json
+          git -C .work/Adreno740 rev-parse HEAD > .work/artifacts/verified-adreno-revision.txt
+          git -C kits/XnuPrelink rev-parse HEAD > .work/artifacts/verified-prelink-revision.txt
+      - name: Build unixnu-wpa_supplicant for macOS arm64e
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          deps="$work/tree/.cache/sources/ath12k-deps"
+          if [ -d "$deps" ]; then
+            rm -rf drivers/Ath12kWifi/deps
+            ln -s "$(cd "$deps" && pwd)" drivers/Ath12kWifi/deps
+          fi
+          # Xcode lipo consumes all arguments following -verify_arch as architectures.
+          # Apply only to the standalone tool after all kernel and parser checks.
+          git apply --check .github/lipo-input-order.patch
+          git apply .github/lipo-input-order.patch
+          python3 drivers/Ath12kWifi/tools/build-supplicant.py --target macos
+          mkdir -p .work/artifacts/wifi
+          cp drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant .work/artifacts/wifi/unixnu-wpa_supplicant
+          cp drivers/Ath12kWifi/out/wpa-macos/report.json .work/artifacts/wifi/wpa_supplicant-report.json
+          shasum -a 256 .work/artifacts/wifi/unixnu-wpa_supplicant
+      - name: Compile the complete standalone source-storage archive
+        if: inputs.stage == 'ufs-bridges'
+        env:
+          UNIXNU_XNU_ARCH: arm64e
+          UNIXNU_IOS_VERSION: '27.0'
+          UNIXNU_XNU_TARGET: macosx
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 scripts/build-tb710fu-source-storage.py --tree "$work/tree" --framework .work/UniXNU
+          cat "$work/tree/build/tb710fu-source-storage/build-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Collect the selected logs and artifacts
+        if: always()
+        run: python3 tools/ci_kernel.py collect
+      - name: Encrypt selected build output
+        env:
+          RECIPIENT_DER: ${{ inputs.recipient }}
+        run: python3 .github/seal.py kernel
+      - name: Upload encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-${{ inputs.stage }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/tb710fu-kernel.cms
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+
+  touch:
+    if: inputs.stage == 'touch-control' || inputs.stage == 'prelink'
+    runs-on: macos-26
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify and build matching Touch Control and widget
+        run: |
+          set -euo pipefail
+          echo "dabfb3245f4bac89bf6d293cfd07585adaad7a62bec4d060974c3b5ee7aa2d6b  .github/board-inputs.json" | shasum -a 256 -c -
+          python3 .github/verify-source.py
+          mkdir -p out/touch
+          export OPD_CODESIGN_ID=-
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$PWD/out/touch"
+          app=out/touch/TB710FUTestScreenshot.app
+          mkdir -p "$app/Contents/MacOS"
+          cp tools/tb710fu-test-screenshot/mac/Info.plist "$app/Contents/Info.plist"
+          xcrun clang -arch arm64 -mmacosx-version-min=14.0 -fobjc-arc -fblocks -O2 tools/tb710fu-test-screenshot/mac/main.m -framework Cocoa -framework CoreGraphics -framework IOKit -framework ImageIO -framework ScreenCaptureKit -o "$app/Contents/MacOS/TB710FUTestScreenshot"
+          codesign --force --sign - --timestamp=none --identifier org.unixnu.tb710fu-test-screenshot "$app"
+          codesign --verify --strict --deep "$app"
+          codesign --display --verbose=4 "$app" 2>&1 | grep -E '^(Identifier|CDHash|Hash type|TeamIdentifier|Signature)=' > out/touch/capture-signed.txt
+          tar -C out/touch -czf out/touch/TB710FUTestScreenshot.tar.gz TB710FUTestScreenshot.app
+          shasum -a 256 out/touch/TB710FUTestScreenshot.tar.gz >> out/touch/capture-signed.txt
+          cd out/touch
+          codesign --verify --strict --deep OPDTouchControl.app
+          for item in OPDTouchControl.app OPDTouchControl.app/Contents/PlugIns/OPDTouchControlWidget.appex; do
+            codesign --display --verbose=4 "$item" 2>&1 | grep -E '^(Identifier|CDHash|Hash type|TeamIdentifier|Signature)=' >> signed.txt
+          done
+          tar -czf OPDTouchControl.tar.gz OPDTouchControl.app
+          shasum -a 256 OPDTouchControl.tar.gz >> signed.txt
+      - name: Encrypt selected build output
+        env:
+          RECIPIENT_DER: ${{ inputs.recipient }}
+        run: python3 .github/seal.py touch
+      - name: Upload encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-touch-${{ github.run_id }}
+          path: ${{ runner.temp }}/tb710fu-touch.cms
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1

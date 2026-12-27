@@ -1,0 +1,423 @@
+Subject: [PATCH] tb710fu: guard NULL panic_info and persist COM5 CDC across panics
+
+Origin-Commit: 7ccfae7 (rewritten clean)
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+Reason: TB710FU has no iBoot panic VRAM (gPanicBase == 0 -> panic_info == NULL); guard
+PE_update_panicheader_nestedpanic() and SavePanicInfo() against NULL deref / spin, and
+drain/hold DWC3 CDC across panic exit paths with zero ramoops dependencies.
+Capture the original EL1 fault before a nested register spill and report stack
+bounds and fault classes alongside the bounded CDC backtrace.
+
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+index be2252c..721f06d 100644
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -948,6 +948,13 @@ SavePanicInfo(
+ 	 * and see your PC here, look down a few frames to see your
+ 	 * early-boot panic there.
+ 	 */
++#if defined(XNU_TB710FU_MACOS27_SERVICES) && XNU_TB710FU_MACOS27_SERVICES
++	if (!panic_info) {
++		printf("TB710FU boot-policy: no embedded panic header; panic info save skipped\n");
++		return;
++	}
++#endif
++
+ 	while (!panic_info || panic_info->eph_panic_log_offset == 0) {
+ 		// rdar://87170225 (PanicHardening: audit panic code for naked spinloops)
+ 		// rdar://88094367 (Add test hooks for panic at different stages in XNU)
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -869,6 +869,9 @@
+ SFLAGS_KASAN = $(SFLAGS_DEVELOPMENT) -DKASAN=1
+ SFLAGS_DEBUG	=
+ SFLAGS_PROFILE	=
++
++# Keep the EL1 vector and the board CDC diagnostic code under one switch.
++SFLAGS_GEN += $(filter -DXNU_TB710FU_CDC=1,$(CFLAGS_EXTRA))
+ 
+ SFLAGS_X86_64	= $(CFLAGS_X86_64)
+ SFLAGS_X86_64H	= $(CFLAGS_X86_64H)
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -627,6 +627,54 @@
+ 
+ el1_sp0_synchronous_vector_long:
+ 	stp		x0, x1, [sp, #-16]!				// Save x0 and x1 to the exception stack
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	// x0/x1 already saved on SP1. No calls, extra stack or faulting-address reads.
++	mrs	x1, TPIDR_EL1
++	cbz	x1, Ltb_sync_skip
++	mrs	x1, ELR_EL1
++	adr	x0, Ltb_spill_start
++	cmp	x1, x0
++	b.lo	Ltb_sync_first
++	adr	x0, Ltb_spill_end
++	cmp	x1, x0
++	b.hs	Ltb_sync_first
++	// A new ELR within the SP0 spill means a fault in the save itself.
++	mrs	x1, MPIDR_EL1
++	ubfx	x1, x1, #8, #8
++	cmp	x1, #8
++	b.hs	Ltb_sync_skip
++	adrp	x0, EXT(tb710fu_sync_slots)@page
++	add	x0, x0, EXT(tb710fu_sync_slots)@pageoff
++	add	x0, x0, x1, lsl #7
++	add	x0, x0, #64
++	b	Ltb_sync_record
++Ltb_sync_first:
++	mrs	x1, MPIDR_EL1
++	ubfx	x1, x1, #8, #8
++	cmp	x1, #8
++	b.hs	Ltb_sync_skip
++	adrp	x0, EXT(tb710fu_sync_slots)@page
++	add	x0, x0, EXT(tb710fu_sync_slots)@pageoff
++	add	x0, x0, x1, lsl #7
++	str	xzr, [x0, #120]
++Ltb_sync_record:
++	str	xzr, [x0, #56]
++	mrs	x1, ELR_EL1
++	str	x1, [x0]
++	mrs	x1, ESR_EL1
++	str	x1, [x0, #8]
++	mrs	x1, SP_EL0
++	str	x1, [x0, #16]
++	mrs	x1, FAR_EL1
++	str	x1, [x0, #24]
++	mrs	x1, CNTVCT_EL0
++	str	x1, [x0, #32]
++	mrs	x1, TPIDR_EL1
++	str	x1, [x0, #40]
++	mov	x1, #1
++	str	x1, [x0, #56]
++Ltb_sync_skip:
++#endif
+ 	mrs		x1, ESR_EL1							// Get the exception syndrome
+ 	/* If the stack pointer is corrupt, it will manifest either as a data abort
+ 	 * (syndrome 0x25) or a misaligned pointer (syndrome 0x26). We can check
+@@ -636,7 +684,31 @@
+ 	CHECK_KERNEL_STACK
+ Lkernel_stack_valid:
+ 	ldp		x0, x1, [sp], #16				// Restore x0 and x1 from the exception stack
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++Ltb_spill_start:
++#endif
+ 	EL1_SP0_VECTOR
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++Ltb_spill_end:
++	// The SP0 frame and x0-x3 are now saved. Keep a failed spill for panic.
++	// Do not touch x0, which points to the freshly saved exception context.
++	mrs	x1, TPIDR_EL1
++	cbz	x1, Ltb_sync_done
++	mrs	x1, MPIDR_EL1
++	ubfx	x1, x1, #8, #8
++	cmp	x1, #8
++	b.hs	Ltb_sync_done
++	adrp	x2, EXT(tb710fu_sync_slots)@page
++	add	x2, x2, EXT(tb710fu_sync_slots)@pageoff
++	add	x2, x2, x1, lsl #7
++	ldr	x1, [x2, #120]
++	cbnz	x1, Ltb_sync_done
++	stp	xzr, xzr, [x2]
++	stp	xzr, xzr, [x2, #16]
++	stp	xzr, xzr, [x2, #32]
++	stp	xzr, xzr, [x2, #48]
++Ltb_sync_done:
++#endif
+ 	adrp	x1, EXT(fleh_synchronous)@page			// Load address for fleh
+ 	add		x1, x1, EXT(fleh_synchronous)@pageoff
+ 	mov		x2, #(FLEH_DISPATCH64_OPTION_SYNC_EXCEPTION)
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -284,6 +284,126 @@
+ 
+ static arm_saved_state64_t *original_faulting_state = NULL;
+ 
++#if defined(__arm64__) && defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++/* Per-Aff1 scratch for EL1 SP0 only. The second entry is reserved for a
++ * synchronous fault within the vector's own frame save. Never follow a
++ * sampled pointer or write a raw SP, FAR, or thread identity to the ring. */
++struct tb_sync_record {
++	uint64_t pc, esr, sp, far, ticks, thread, reserved, valid;
++};
++_Static_assert(sizeof(struct tb_sync_record) == 64, "TB710FU sync record ABI");
++extern volatile struct tb_sync_record tb710fu_sync_slots[8][2];
++volatile struct tb_sync_record tb710fu_sync_slots[8][2] __attribute__((aligned(64), used));
++extern void tb710fu_cdc_bt_value(unsigned field, uint64_t value);
++/* Only the first fatal exception publishes a frame. Never emit its address. */
++extern uintptr_t tb710fu_cdc_fault_fp;
++uintptr_t tb710fu_cdc_fault_fp;
++
++struct tb_stack_bounds {
++	uint64_t base[3];
++};
++
++static unsigned
++tb_stack_class(const struct tb_stack_bounds *bounds, uint64_t addr, uint64_t *room)
++{
++	const uint64_t sizes[3] = { KERNEL_STACK_SIZE, INTSTACK_SIZE, EXCEPSTACK_SIZE };
++	if (room) {
++		*room = 0;
++	}
++	for (unsigned i = 0; i < 3; ++i) {
++		const uint64_t base = bounds->base[i];
++		if (base && addr >= base && addr - base < sizes[i]) {
++			if (room) {
++				*room = addr - base;
++			}
++			return 1u + 2u * i;
++		}
++	}
++	for (unsigned i = 0; i < 3; ++i) {
++		const uint64_t base = bounds->base[i];
++		if (base && addr < base && base - addr <= PAGE_SIZE) {
++			return 2u + 2u * i;
++		}
++	}
++	return (bounds->base[0] || bounds->base[1] || bounds->base[2]) ? 7u : 0u;
++}
++
++static bool
++tb_has_data_far(uint64_t esr)
++{
++	return ESR_EC(esr) == ESR_EC_DABORT_EL1 &&
++	       !(ESR_ISS(esr) & ISS_DA_FNV) && ISS_DA_FSC(ESR_ISS(esr)) != FSC_SYNC_EXT_ABORT;
++}
++
++static void
++tb_emit_stack_context(const arm_saved_state64_t *state, uint64_t pc)
++{
++	uint64_t mpidr, tid, room;
++	__asm__ volatile ("mrs %0, MPIDR_EL1" : "=r" (mpidr));
++	__asm__ volatile ("mrs %0, TPIDR_EL1" : "=r" (tid));
++	const unsigned aff = (unsigned)((mpidr >> 8) & 255u);
++	thread_t th = current_thread();
++	cpu_data_t *cpu = th ? th->machine.CpuDatap : NULL;
++	const struct tb_stack_bounds bounds = { {
++		th ? th->kernel_stack : 0,
++		cpu && cpu->intstack_top >= INTSTACK_SIZE ? cpu->intstack_top - INTSTACK_SIZE : 0,
++		cpu && cpu->excepstack_top >= EXCEPSTACK_SIZE ? cpu->excepstack_top - EXCEPSTACK_SIZE : 0,
++	} };
++	const volatile struct tb_sync_record *first = aff < 8 ? &tb710fu_sync_slots[aff][0] : NULL;
++	const volatile struct tb_sync_record *second = first ? first + 1 : NULL;
++	const uint64_t sp = state->sp;
++	const uint64_t need = sizeof(arm_context_t);
++	unsigned pair = 0;
++	if (tid && second && second->valid && second->thread == tid &&
++	    second->pc == pc && second->sp == sp && second->esr == state->esr) {
++		pair = 3;
++		if (first->valid && first->thread == tid && first->sp >= need &&
++		    first->sp - need == sp && first->ticks <= second->ticks) {
++			pair = 2;
++		}
++	} else if (tid && first && first->valid && first->thread == tid &&
++	    first->pc == pc && first->sp == sp && first->esr == state->esr) {
++		pair = 1;
++	}
++	tb710fu_cdc_bt_value(64, cpu ? cpu->cpu_number : 0xffffu);
++	tb710fu_cdc_bt_value(65, aff);
++	tb710fu_cdc_bt_value(66, pair);
++	tb710fu_cdc_bt_value(67, need);
++	if (pair == 2) {
++		tb710fu_cdc_bt_value(68, first->pc);
++		tb710fu_cdc_bt_value(69, first->esr);
++		tb710fu_cdc_bt_value(70, tb_stack_class(&bounds, first->sp, &room));
++		tb710fu_cdc_bt_value(71, room);
++		tb710fu_cdc_bt_value(72, tb_has_data_far(first->esr) ?
++		    tb_stack_class(&bounds, first->far, NULL) : 0);
++		tb710fu_cdc_bt_value(73, second->ticks - first->ticks);
++	}
++	const bool far_valid = tb_has_data_far(state->esr);
++	const uint64_t dist = far_valid && state->far >= sp ? state->far - sp : 0;
++	tb710fu_cdc_bt_value(74, tb_stack_class(&bounds, sp, &room));
++	tb710fu_cdc_bt_value(75, room);
++	tb710fu_cdc_bt_value(76, far_valid ? tb_stack_class(&bounds, state->far, NULL) : 0);
++	tb710fu_cdc_bt_value(77, dist == 8 ? 1u : (dist == 16 ? 2u : 0u));
++	tb710fu_cdc_bt_value(78, KERNEL_STACK_SIZE);
++	tb710fu_cdc_bt_value(79, 1);
++
++	/* The failed spill leaves x29 intact. Only trust a frame on this
++	 * thread's stack after matching both faults and the lower guard. */
++	if (pair == 2 && first && tb_has_data_far(first->esr) &&
++	    tb_stack_class(&bounds, first->sp, NULL) == 1 &&
++	    tb_stack_class(&bounds, first->far, NULL) == 2 &&
++	    tb_stack_class(&bounds, sp, NULL) == 2 &&
++	    tb_stack_class(&bounds, state->far, NULL) == 2 &&
++	    (dist == 8 || dist == 16)) {
++		const uintptr_t fp = state->fp;
++		if ((fp & 15u) == 0 && fp >= first->sp &&
++		    fp - bounds.base[0] <= KERNEL_STACK_SIZE - 2 * sizeof(uintptr_t)) {
++			__atomic_store_n(&tb710fu_cdc_fault_fp, fp, __ATOMIC_RELEASE);
++		}
++	}
++}
++#endif
++
+ /*
+  * A self-restrict mode describes which (if any, or several) special permissive
+  * modes are active at the time of a fault. This, in part, determines how the
+@@ -625,7 +745,23 @@
+ 	ss_valid = is_saved_state64(ss);
+ 	arm_saved_state64_t *state = saved_state64(ss);
+ 
+-	os_atomic_cmpxchg(&original_faulting_state, NULL, state, seq_cst);
++	if (os_atomic_cmpxchg(&original_faulting_state, NULL, state, seq_cst)) {
++#if defined(__arm64__) && defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++		/* Only the original kernel exception has a trusted saved context.
++		 * Do not emit general registers, process data, FAR or user state. */
++		if (ss_valid && PSR64_IS_KERNEL(state->cpsr)) {
++			uint64_t pc = state->pc, lr = state->lr;
++#if __has_feature(ptrauth_calls)
++			pc = (uintptr_t)ptrauth_strip((void *)pc, ptrauth_key_function_pointer);
++			lr = (uintptr_t)ptrauth_strip((void *)lr, ptrauth_key_return_address);
++#endif
++			tb710fu_cdc_bt_value(0, pc);
++			tb710fu_cdc_bt_value(1, lr);
++			tb710fu_cdc_bt_value(2, state->esr);
++			tb_emit_stack_context(state, pc);
++		}
++#endif
++	}
+ 
+ 	// rdar://80659177
+ 	// Read SoCD tracepoints up to twice — once the first time we call panic and
+diff --git a/osfmk/kdp/output_stages/out_shmem.c b/osfmk/kdp/output_stages/out_shmem.c
+index cc8b63f..5aa042e 100644
+--- a/osfmk/kdp/output_stages/out_shmem.c
++++ b/osfmk/kdp/output_stages/out_shmem.c
+@@ -650,6 +650,17 @@ shmem_unmark_as_busy(void)
+ void
+ panic_spin_shmcon(void)
+ {
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	{
++		extern int  tb710fu_cdc_panic_drain(unsigned milliseconds);
++		extern void tb710fu_cdc_panic_loop(void);
++
++		if (tb710fu_cdc_panic_drain(6000u)) {
++			tb710fu_cdc_panic_loop();
++		}
++	}
++#endif
++
+ 	if (!PE_i_can_has_debugger(NULL)) {
+ 		return;
+ 	}
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -65,6 +65,9 @@
+ #include <kern/percpu.h>
+ #include <kern/spl.h>
+ #include <kern/thread.h>
++#if defined(__arm64__) && defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++#include <kern/backtrace.h>
++#endif
+ #include <kern/assert.h>
+ #include <kern/sched_prim.h>
+ #include <kern/socd_client.h>
+@@ -1338,6 +1341,38 @@
+ 	/* Never hide pointers from panic logs. */
+ 	doprnt_hide_pointers = FALSE;
+ 
++#if defined(__arm64__) && defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	/* Record the first panic before either trap path reaches SavePanicInfo.
++	 * This board has no iBoot panic header. Do not inspect panic arguments. */
++	static unsigned tb_bt_started;
++	if (CPUDEBUGGERCOUNT == 1 && !__atomic_exchange_n(&tb_bt_started, 1u, __ATOMIC_RELAXED)) {
++		extern void tb710fu_cdc_bt_value(unsigned field, uint64_t value);
++		extern vm_offset_t vm_kernel_slide;
++		static uintptr_t tb_frames[16];
++		unsigned int n = 0;
++
++		tb710fu_cdc_bt_value(3, panic_caller);
++		tb710fu_cdc_bt_value(4, vm_kernel_slide);
++		if (current_thread() != NULL && current_thread()->kernel_stack != 0) {
++			extern uintptr_t tb710fu_cdc_fault_fp;
++			uintptr_t fp = __atomic_exchange_n(&tb710fu_cdc_fault_fp, 0, __ATOMIC_ACQUIRE);
++			n = backtrace(tb_frames, 16, NULL, NULL);
++			/* A panic on the exception stack can yield no thread frames.
++			 * Recheck the current stack before using XNU's own unwinder. */
++			uintptr_t base = current_thread()->kernel_stack;
++			if (n == 0 && base && fp >= base && (fp & 15u) == 0 &&
++			    fp - base <= KERNEL_STACK_SIZE - 2 * sizeof(uintptr_t)) {
++				struct backtrace_control ctl = { .btc_frame_addr = fp };
++				n = backtrace(tb_frames, 16, &ctl, NULL);
++			}
++		}
++		for (unsigned int i = 0; i < n; i++) {
++			tb710fu_cdc_bt_value(16u + i, tb_frames[i]);
++		}
++		tb710fu_cdc_bt_value(5, n);
++	}
++#endif
++
+ 	if (ctx != NULL) {
+ 		/*
+ 		 * We called into panic from a trap, no need to trap again. Set the
+@@ -1370,6 +1405,16 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
+ void __attribute__((noinline, optnone))
+ panic_spin_forever(void)
+ {
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	{
++		extern int  tb710fu_cdc_panic_drain(unsigned milliseconds);
++		extern void tb710fu_cdc_panic_loop(void);
++
++		if (tb710fu_cdc_panic_drain(6000u)) {
++			tb710fu_cdc_panic_loop();
++		}
++	}
++#endif
+ 	for (;;) {
+ #if defined(__arm__) || defined(__arm64__)
+ 		/* On arm32, which doesn't have a WFE timeout, this may not return.  But that should be OK on this path. */
+@@ -1390,6 +1435,13 @@ panic_stackshot_release_lock(void)
+ static void
+ kdp_machine_reboot_type(unsigned int type, uint64_t debugger_flags)
+ {
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	{
++		extern int tb710fu_cdc_panic_drain(unsigned milliseconds);
++
++		(void)tb710fu_cdc_panic_drain(4000u);
++	}
++#endif
+ 	if ((type == kPEPanicRestartCPU) && (debugger_flags & DEBUGGER_OPTION_SKIP_PANICEND_CALLOUTS)) {
+ 		PEHaltRestart(kPEPanicRestartCPUNoCallouts);
+ 	} else {
+@@ -1544,6 +1596,17 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		}
+ 	}
+ 
++#if defined(XNU_TB710FU_CDC) && XNU_TB710FU_CDC
++	{
++		extern int  tb710fu_cdc_panic_drain(unsigned milliseconds);
++		extern void tb710fu_cdc_panic_loop(void);
++
++		if (tb710fu_cdc_panic_drain(6000u)) {
++			tb710fu_cdc_panic_loop();
++		}
++	}
++#endif
++
+ #if CONFIG_KDP_INTERACTIVE_DEBUGGING
+ 	/*
+ 	 * If reboot on panic is enabled and the caller of panic indicated that we should skip
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index fd449f7..f466519 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -737,8 +737,7 @@ PE_update_panicheader_nestedpanic()
+ 	 * if the panic header pointer is bogus (e.g. someone stomped on it) then bail.
+ 	 */
+ 	if (!panic_info) {
+-		/* if this happens in development then blow up bigly */
+-		assert(panic_info);
++		/* No iBoot panic VRAM region on TB710FU; avoid nested panic so the CDC panic loop stays reachable. */
+ 		return;
+ 	}
+ 

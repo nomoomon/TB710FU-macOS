@@ -1,0 +1,139 @@
+name: macos-gpu-addon
+
+# Manual only: builds the zero-Vulkan / zero-Turnip / zero-m2v arm64e
+# NativeAdrenoMetalV2.bundle from the pinned UniXNU/NativeMetal driver
+# (AIR -> Mesa NIR -> Adreno 750 IR3 + PM4 + NativeAdrenoABI v2) and packs
+# it as an NGPUADD2 GPU addon for /Library/GPUBundles.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Add GPUBundles/NativeAdrenoMetal.publish (activates real Metal device)'
+        type: boolean
+        default: true
+      recipient:
+        description: Public RSA X.509 certificate in single-line base64 DER
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-macos-gpu-addon
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+  UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+  MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+  GPU_ADDON_BUDGET: 12582912
+
+jobs:
+  gpu-addon:
+    name: macos27 NativeMetal V2 (A750, zero Vulkan)
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Check out TB710FU repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify board sources and restore pinned inputs
+        run: |
+          set -euo pipefail
+          echo "dabfb3245f4bac89bf6d293cfd07585adaad7a62bec4d060974c3b5ee7aa2d6b  .github/board-inputs.json" | shasum -a 256 -c -
+          python3 .github/verify-source.py
+
+      - name: Check out pinned NativeMetal GPU driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          fetch-depth: 0
+          path: external/NativeMetal
+          persist-credentials: false
+
+      - name: Check out pinned UniXNU framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.13'
+
+      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+        run: |
+          set -euo pipefail
+          brew install llvm bison ninja
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+
+
+      - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
+        run: |
+          set -euo pipefail
+          args=(
+            --source external/NativeMetal
+            --framework .work/UniXNU
+            --mesa-src .work/mesa-src
+            --mesa-build .work/mesa-compiler-macos27
+            --out build/tb710fu-native-metal-v2
+            --work "$RUNNER_TEMP/tb710fu-native-metal-v2-work"
+            --budget-bytes "${GPU_ADDON_BUDGET}"
+          )
+          if [ "${{ inputs.publish }}" = "true" ]; then
+            args+=(--publish)
+          fi
+          python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
+          tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
+            -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
+
+      - name: Step summary
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, pathlib
+          report = pathlib.Path('build/tb710fu-native-metal-v2/report.json')
+          r = json.loads(report.read_text())
+          if r['sensor_sha256'] != '27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52' or r['driver_patches'].get('patches/native-metal/0059-tb710fu-dp-mirror-writeback.patch') != '4e19b895a6f6e5e53fcd991fd8888b7873f1e56402bdef4b625ff4735c23b821':
+              raise SystemExit('Missing sensor registry or DP mirror writeback')
+          r['board_source_sha256'] = 'ecb9c858f3963e483ace30f88daa1db496b88adda6a00cf26ea8198fe80f3408'
+          report.write_text(json.dumps(r, indent=2) + chr(10))
+          print('## NativeAdrenoMetalV2 (Zero Vulkan / Zero Turnip / Zero m2v)')
+          print(f"- driver_rev: `{r['driver_rev']}`")
+          print(f"- executable: `{r['executable_bytes']}` B (`{r['signed_executable_sha256'][:16]}...`)")
+          print(f"- addon: `{r['addon']}` (`{r['addon_bytes']}` B / budget `{r['budget_bytes']}` B)")
+          print(f"- publish marker: `{r['publish']}`")
+          print(f"- CDHash (4 KiB): `{r['cdhash']}`")
+          PY
+
+      - name: Confirm that the patched Objective-C++ file matches the isolated local replay
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/tb710fu-native-metal-v2-work/PadNativeMetal"
+          echo "111ce0b3e259dbaf71d1d0c6258f39aa1fc140088d7098f1e24cbdfc3b572394  objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm" | shasum -a 256 -c -
+      - name: Encrypt selected build output
+        env:
+          RECIPIENT_DER: ${{ inputs.recipient }}
+        run: python3 .github/seal.py gpu
+      - name: Upload encrypted output
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-native-metal-v2-${{ github.run_id }}
+          path: ${{ runner.temp }}/tb710fu-gpu.cms
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1

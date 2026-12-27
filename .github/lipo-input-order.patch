@@ -1,0 +1,12 @@
+--- a/drivers/Ath12kWifi/tools/build-supplicant.py
++++ b/drivers/Ath12kWifi/tools/build-supplicant.py
+@@ -65,3 +65,3 @@
+                                 goal], cwd=source, env=env, check=True)
+-            subprocess.run(["lipo", "-verify_arch", "arm64e", source / lib.name], check=True)
++            subprocess.run(["lipo", source / lib.name, "-verify_arch", "arm64e"], check=True)
+             stage = base / "static"
+@@ -71,3 +71,3 @@
+             stage.rename(crypto)
+-    subprocess.run(["lipo", "-verify_arch", "arm64e", lib], check=True)
++    subprocess.run(["lipo", lib, "-verify_arch", "arm64e"], check=True)
+     flags.append("-I" + str(crypto / "include"))

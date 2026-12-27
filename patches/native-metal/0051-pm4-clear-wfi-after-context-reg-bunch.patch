@@ -1,0 +1,32 @@
+Subject: [TB710FU] Invalidate the idle marker after a context register batch
+
+Origin-Commit: 2c77683af35a7757dd4d60176b4c3a377e9b654d
+Upstream-Ref: UniXNU/NativeMetal@2c77683af35a7757dd4d60176b4c3a377e9b654d
+
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -898,6 +898,7 @@
+         *dst++ = reg_vals[i].second;
+     }
+     seg.word_count += total_dwords;
++    last_pkt_was_wfi_ = false;
+     return NM_EMIT_OK;
+ }
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -1846,7 +1846,14 @@
+     {
+         nm::pm4::IbWriter w({1024, 16, 16, 4});
+         assert(w.ensure_budget(32, 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS) == NM_EMIT_OK);
++        assert(w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u) == NM_EMIT_OK);
++        assert(w.last_pkt_was_wfi());
+         assert(w.emit_context_reg_bunch({{REG_A7XX_RB_CCU_CNTL, 0x68u}}) == NM_EMIT_ERR_INVALID_ARGUMENT);
++        assert(w.last_pkt_was_wfi()); // The rejected write emitted no packet.
++        assert(w.emit_context_reg_bunch({{0x8000u, 0u}}) == NM_EMIT_OK);
++        assert(!w.last_pkt_was_wfi()); // A following CCU update must wait again.
++        assert(w.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0u) == NM_EMIT_OK);
++        assert(w.last_pkt_was_wfi());
+     }
+
+     // 2. #214.2: Reflected compute path uploads ir3_driver_params_cs (SB6_CS_SHADER, dst_off=0,

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.patch text eol=lf
+patches/ufs/0002-transactional-handoff.patch whitespace=-blank-at-eol
+*.sh text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+patches/ufs/0010-event-driven-root-publication.patch whitespace=-blank-at-eol
+patches/xnu/platform/0025-tb710fu-platform-sleep.patch whitespace=-space-before-tab,-blank-at-eol

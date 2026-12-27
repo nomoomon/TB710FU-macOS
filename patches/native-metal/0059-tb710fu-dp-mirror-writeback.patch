@@ -1,0 +1,561 @@
+Subject: [TB710FU] Resolve paired UBWC4 writes to the DP mirror anchor
+
+The DP worker reads the original linear IOSurface. Track paired writes at
+the command access recorder (WindowServer need not present a drawable).
+Only while a sink is attached, merge a full A2D resolve into the producer
+plan before its signal, split or commit. Completion is checked by GOP.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -3738,6 +3738,7 @@
+     BOOL isWrite;
+     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
+     id gpuRotTex = nil;
++    id dpMirrorBase = nil;
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
+@@ -11318,6 +11319,9 @@
+     uint64_t _wsUbwcLastCbKey;
+     NMV2IoSurfaceRoot *_retiredWsLinearRoot;
+     NmV2ResourceInfo _retiredWsLinearRes;
++    NMV2PhysRange _dpLinearRange;
++    uint64_t _dpLinearPinBytes;
++    uint32_t _dpLinearStride;
+ }
+ @property(copy, nullable) NSString *label;
+ - (BOOL)_packA740Descriptor:(uint32_t[16])outDwords;
+@@ -13204,6 +13208,7 @@
+     std::vector<MTLCommandBufferHandler> _completedHandlers;
+     NSMutableArray<NMV2PendingPresent *> *_presentedDrawables;
+     NSMutableArray<NMV2Texture *> *_pendingGpuRotPresentTextures;
++    NSMutableArray<NMV2Texture *> *_dpMirrorWrites;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventWaits;
+     NSMutableArray<NMV2PendingEventOp *> *_pendingEventSignals;
+     NSMutableArray<NMV2CmdSegment *> *_segments;
+@@ -13339,6 +13344,8 @@
+ - (void)configWithCommandBufferDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+ - (BOOL)_sealCurrentBatchSegment;
+ - (void)_emitPendingGpuRotPresents;
++- (void)_trackDpMirrorWriteLocked:(const NMV2CmdPhysAccess &)a;
++- (void)_flushDpMirrorWrites;
+ - (BOOL)_recordCommandAccesses:(const std::vector<NMV2CmdPhysAccess> &)accesses
+                     allowSplit:(BOOL)allowSplit
+                    outDidSplit:(BOOL *)outDidSplit;
+@@ -13989,6 +13996,13 @@
+         NMV2PhysRange pr{};
+         if (nm_v2_texture_effective_phys_range(tex, &pr)) {
+             out.push_back(NMV2CmdPhysAccess{nil, pr, tex->_res, isWrite, syncDirect});
++            if (isWrite && tex->_layout == NM_LAYOUT_UBWC_4 && !tex->_gpuReadOnly &&
++                !tex->_isImmutableGpuRo && pr.iosurfaceId) {
++                NMV2Texture *base = tex;
++                while (base->_parentTexture) base = base->_parentTexture;
++                if (base->_dpLinearRange.iosurfaceId && base->_physRange.iosurfaceId == pr.iosurfaceId)
++                    out.back().dpMirrorBase = base;
++            }
+         }
+     }
+     // Plane 1 (bi-planar YCbCr: shadow OR direct, #510 P2 #17)
+@@ -24954,6 +24968,7 @@
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
+     [cb _emitPendingGpuRotPresents];
++    [cb _flushDpMirrorWrites];
+     [cb _runCommitTimeUboCopies];
+     NSArray<NMV2ResidencySet *> *queueSets = nil;
+     NMV2_LOCK(self) {
+@@ -25944,6 +25959,7 @@
+         (void)[self _sealCurrentBatchSegment];
+         return;
+     }
++    [self _flushDpMirrorWrites];
+     const int32_t rc = nm_v2_batch_signal_event(
+         _batch, ev->_eventRes.token_id, ev->_eventRes.token_generation,
+         ev->_eventRes.token_kind, ev->_eventRes.token_flags, 0ULL, value);
+@@ -25970,6 +25986,180 @@
+ - (void)encodeSignalEventScheduled:(id<MTLEvent>)event value:(uint64_t)value {
+     [self encodeSignalEvent:event value:value];
+ }
++// Capture after the access recorder's split decision. Preserve the writable
++// base of a partial or reinterpreted child view until the GPU retires.
++- (void)_trackDpMirrorWriteLocked:(const NMV2CmdPhysAccess &)a {
++    // A later direct write to the original plane supersedes a deferred
++    // resolve. Never overwrite that newer content at the end of the batch.
++    for (NSUInteger i = _dpMirrorWrites.count; i > 0; --i) {
++        NMV2Texture *pending = _dpMirrorWrites[i - 1];
++        if (nm_v2_phys_ranges_may_overlap(a.range, pending->_dpLinearRange))
++            [_dpMirrorWrites removeObjectAtIndex:i - 1];
++    }
++    NMV2Texture *base = (NMV2Texture *)a.dpMirrorBase;
++    if (!base) return;
++    for (NMV2Texture *t in _dpMirrorWrites) {
++        if (t->_iosurfaceRoot == base->_iosurfaceRoot) return;
++    }
++    if (!_dpMirrorWrites) _dpMirrorWrites = [[NSMutableArray alloc] init];
++    [_dpMirrorWrites addObject:base];
++}
++
++// Only kernels with the private receipt dispatcher expose a connection ID.
++static uint32_t nm_v2_dp_mirror_session() {
++    uint32_t session = 0;
++    size_t n = sizeof(session);
++    return sysctlbyname("hw.tb710fu_dp_mirror_dpmr", &session, &n, nullptr, 0) == 0 &&
++           n == sizeof(session) ? session : 0;
++}
++
++// No layout guesses. The original uncompressed plane must hold every row,
++// and the source must still be the companion paired to that same anchor.
++static bool nm_v2_dp_mirror_pair(NMV2Texture *t) {
++    NMV2IoSurfaceRoot *comp = t->_iosurfaceRoot;
++    const auto &range = t->_dpLinearRange;
++    const uint32_t bpr = t->_dpLinearStride;
++    if (!comp || !comp->_isUbwc4 || !comp->_ubwcAnchorSurface || !t->_iosurface ||
++        t->_layout != NM_LAYOUT_UBWC_4 || t->_gpuReadOnly || t->_isImmutableGpuRo ||
++        !(comp->_gpuAccessMask & 2u) || nm_v2_is_strict_ro_texture_usage(t->_desc.usage) ||
++        !range.iosurfaceId || range.iosurfaceId != comp->_ubwcAnchorSurfaceId ||
++        range.iosurfaceId != IOSurfaceGetID(t->_iosurface) ||
++        !comp->_iosurfaceId || comp->_iosurfaceId != t->_physRange.iosurfaceId ||
++        !t->_res.token_id || !t->_res.gpu_va || !range.cpuBaseAddr || range.relOffset ||
++        !t->_physRange.cpuBaseAddr || !t->_physRange.byteExtent ||
++        nm_v2_u64_ranges_overlap(t->_physRange.cpuBaseAddr, t->_physRange.byteExtent,
++                                 range.cpuBaseAddr, range.byteExtent) ||
++        nm_v2_phys_ranges_may_overlap(t->_physRange, range) ||
++        (t->_nmPixelFormat != NM_FMT_BGRA8_UNORM && t->_nmPixelFormat != NM_FMT_BGRA8_UNORM_SRGB) ||
++        !comp->_width || !comp->_height || t->_desc.width != comp->_width ||
++        t->_desc.height != comp->_height || bpr < uint64_t(comp->_width) * 4u ||
++        (bpr & 63u) ||
++        range.byteExtent < uint64_t(bpr) * comp->_height ||
++        range.byteExtent > IOSurfaceGetAllocSize(t->_iosurface)) return false;
++    // Native one-plane BGRA surfaces can report a different outer stride.
++    const size_t planeBpr = IOSurfaceGetPlaneCount(t->_iosurface)
++        ? IOSurfaceGetBytesPerRowOfPlane(t->_iosurface, 0) : 0;
++    if (bpr != (planeBpr ? planeBpr : IOSurfaceGetBytesPerRow(t->_iosurface))) return false;
++    CFTypeRef value = IOSurfaceCopyValue(t->_iosurface, CFSTR("Opd2404UbwcSurfId"));
++    if (!value) return false;
++    int64_t idValue = 0;
++    const bool paired = CFGetTypeID(value) == CFNumberGetTypeID() &&
++        CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &idValue) &&
++        idValue == comp->_iosurfaceId;
++    CFRelease(value);
++    return paired;
++}
++
++static bool nm_v2_dp_mirror_target(NMV2DeviceState *st, NMV2Texture *t, NMV2PhysRange &range) {
++    // Hot promotion already owns this view. Re-imported companions instead
++    // keep the original IOSurfaceRef and validated, zero-offset geometry.
++    static NMV2Lock lock;
++    NMV2IoSurfaceRoot *root = nil;
++    NMV2_LOCK_RAW(lock) { root = t->_retiredWsLinearRoot; }
++    const uint32_t w = (uint32_t)t->_desc.width, h = (uint32_t)t->_desc.height;
++    const uint32_t bpr = t->_dpLinearStride;
++    if (!root) {
++        if (!t->_dpLinearPinBytes || t->_dpLinearPinBytes < range.byteExtent) return false;
++        int32_t rc = NM_V2_OK;
++        BOOL alias = NO;
++        NMV2IoSurfaceRoot *candidate = [st _acquireIoSurfaceRootForDevice:t->_device
++            iosurface:t->_iosurface pageAlignedBase:range.cpuBaseAddr totalPinBytes:t->_dpLinearPinBytes
++            iosurfaceId:range.iosurfaceId pixelFormat:t->_nmPixelFormat width:w height:h strideBytes:bpr
++            wantGpuReadOnly:NO wantUbwc4:NO outRc:&rc outAliasConflict:&alias];
++        if (!candidate) return false;
++        const auto &r = candidate->_res;
++        NmV2ResourceInfo view{};
++        if (alias || rc != NM_V2_OK || candidate->_isUbwc4 || !(candidate->_gpuAccessMask & 2u) ||
++            candidate->_iosurfaceId != range.iosurfaceId || candidate->_pageAlignedBase != range.cpuBaseAddr ||
++            !r.token_id || r.size_bytes < range.byteExtent ||
++            nm_v2_resource_create_view(st->_dev, r.token_id, r.token_generation, r.token_kind, r.token_flags,
++                NM_RES_EXTERNAL_IOSURFACE, 0ULL, range.byteExtent, t->_nmPixelFormat, w, h, bpr, &view) != NM_V2_OK) {
++            [st _releaseIoSurfaceRoot:candidate];
++            return false;
++        }
++        // Never hold the publication lock across an import, wait or release.
++        // Concurrent command buffers may race to create a view. Publish once.
++        bool installed = false;
++        NMV2_LOCK_RAW(lock) {
++            if (!t->_retiredWsLinearRoot) {
++                t->_retiredWsLinearRes = view;
++                t->_retiredWsLinearRoot = candidate;
++                installed = true;
++            }
++            root = t->_retiredWsLinearRoot;
++        }
++        if (!installed) {
++            nm_v2_resource_destroy(st->_dev, view.token_id, view.token_generation, view.token_kind, view.token_flags);
++            [st _releaseIoSurfaceRoot:candidate];
++        }
++    }
++    nm_v2_inherit_iosurface_root_vmobj(range, root);
++    const auto &dst = t->_retiredWsLinearRes;
++    return !root->_isUbwc4 && (root->_gpuAccessMask & 2u) && root->_iosurfaceId == range.iosurfaceId &&
++        root->_pageAlignedBase == range.cpuBaseAddr && root->_totalPinBytes >= range.byteExtent &&
++        dst.token_id && dst.token_id != t->_res.token_id && dst.gpu_va && dst.gpu_va != t->_res.gpu_va &&
++        dst.stride_bytes == bpr && dst.size_bytes >= uint64_t(bpr) * h;
++}
++
++// Build an unsubmitted suffix. Only a complete suffix is merged, so a failed
++// barrier, A2D encode or merge cannot leave a half-copy in the producer plan.
++static bool nm_v2_dp_mirror_resolve(NmV2Device *dev, NmV2CommandBatch *batch,
++                                    const NmV2ResourceInfo &src, const NmV2ResourceInfo &dst,
++                                    uint32_t width, uint32_t height, uint32_t session) {
++    NmV2CommandBatch *suffix = nullptr;
++    if (nm_v2_batch_create(dev, &suffix) != NM_V2_OK || !suffix) return false;
++    const bool merged = nm_v2_batch_barrier(suffix, 1u, 1u) == NM_V2_OK &&
++        nm_v2_batch_blit_copy_texture(suffix,
++            src.token_id, src.token_generation, src.token_kind, src.token_flags,
++            dst.token_id, dst.token_generation, dst.token_kind, dst.token_flags,
++            width, height) == NM_V2_OK &&
++        nm_v2_batch_barrier(suffix, 1u, 1u) == NM_V2_OK &&
++        nm_v2_batch_merge_dp_mirror_from(dev, batch, suffix, session) == NM_V2_OK;
++    nm_v2_batch_destroy(suffix);
++    return merged;
++}
++
++- (void)_flushDpMirrorWrites {
++    if (!_dpMirrorWrites) return;
++    NSArray<NMV2Texture *> *writes = _dpMirrorWrites;
++    _dpMirrorWrites = nil;
++    if (_committedFlag || _inRenderPass || _error || !_batch) return;
++    const uint32_t session = nm_v2_dp_mirror_session();
++    if (!session) return;
++    NMV2DeviceState *st = _deviceState ?: nm_v2_state(_device);
++    if (!st || !st->_dev) return;
++    for (NMV2Texture *t in writes) {
++        if (!nm_v2_dp_mirror_pair(t) ||
++            nm_v2_batch_has_write_to(st->_dev, _batch, t->_res.token_id) != 1) continue;
++        NMV2PhysRange range = t->_dpLinearRange;
++        if (!nm_v2_dp_mirror_target(st, t, range) || [st _isRangeFaultedForShadow:range]) continue;
++        // Optional copies may not split the producer or turn shadow aliasing
++        // into a command-buffer error. The normal direct lease path handles
++        // prior submissions, CPU access and retirement.
++        if (nm_v2_dp_mirror_session() != session || !nm_v2_dp_mirror_pair(t)) continue;
++        NMV2_LOCK(self) {
++            bool conflict = false;
++            for (NMV2ShadowSyncEntry *e in _curBatchShadowSyncs) {
++                if (e && e->_root && (nm_v2_phys_ranges_may_overlap(range, e->_root->_physRange) ||
++                                      nm_v2_phys_ranges_may_overlap(t->_physRange, e->_root->_physRange))) {
++                    conflict = true;
++                    break;
++                }
++            }
++            if (conflict || _committedFlag || _inRenderPass || _error || !_batch) continue;
++            const auto &dst = t->_retiredWsLinearRes;
++            // Reserve before merge. These two direct leases are on this
++            // same segment and cannot split or fail after A2D is encoded.
++            _curBatchDirectAccesses.reserve(_curBatchDirectAccesses.size() + 2);
++            if (!nm_v2_dp_mirror_resolve(st->_dev, _batch, t->_res, dst,
++                                        (uint32_t)t->_desc.width, (uint32_t)t->_desc.height, session)) continue;
++            _curBatchDirectAccesses.push_back({t->_physRange, t->_res, NO});
++            _curBatchDirectAccesses.push_back({range, dst, YES});
++            _hasExternalIosurfaceWrite = YES;
++            [_retainedObjects addObject:t];
++        }
++    }
++}
+ - (BOOL)_sealCurrentBatchSegment {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev || !_batch) return NO;
+@@ -25980,6 +26170,7 @@
+         }
+         return NO;
+     }
++    [self _flushDpMirrorWrites];
+     NMV2CmdSegment *seg = [[NMV2CmdSegment alloc] init];
+     seg->_kind = kNMV2SegGpuBatch;
+     NMV2_LOCK(self) {
+@@ -26162,6 +26353,7 @@
+                 };
+                 for (const NMV2CmdPhysAccess &a : accesses) {
+                     if (a.range.byteExtent == 0ULL) continue;
++                    if (a.isWrite && (_dpMirrorWrites || a.dpMirrorBase)) [self _trackDpMirrorWriteLocked:a];
+                     size_t hitIdx = SIZE_MAX;
+                     size_t hitSlot = 4;
+                     for (size_t s = 0; s < 4; ++s) {
+@@ -26291,6 +26483,7 @@
+     NMV2_LOCK(self) {
+         for (const NMV2CmdPhysAccess &a : accesses) {
+             if (a.range.byteExtent == 0ULL) continue;
++            if (a.isWrite && (_dpMirrorWrites || a.dpMirrorBase)) [self _trackDpMirrorWriteLocked:a];
+             if (a.shadowRoot != nil) {
+                 const uint32_t newFlag = a.isWrite ? kNMV2ShadowAccessShadowWrite : kNMV2ShadowAccessShadowRead;
+                 NMV2ShadowSyncEntry *found = nil;
+@@ -29026,6 +29219,7 @@
+         return;
+     }
+     [self _emitPendingGpuRotPresents];
++    [self _flushDpMirrorWrites];
+     [self _runCommitTimeUboCopies];
+     [self _registerCommittedShadowWritesIfNeeded];
+     BOOL shouldRun = NO;
+@@ -29698,6 +29892,8 @@
+             nm_v2_inherit_iosurface_root_vmobj(compPhysRange, compRoot);
+             baseTex->_retiredWsLinearRoot = baseTex->_iosurfaceRoot;
+             baseTex->_retiredWsLinearRes = baseTex->_res;
++            baseTex->_dpLinearRange = baseTex->_physRange;
++            baseTex->_dpLinearStride = bpr;
+             baseTex->_iosurfaceRoot = compRoot;
+             baseTex->_res = newBaseInfo;
+             baseTex->_layout = NM_LAYOUT_UBWC_4;
+@@ -43198,6 +43394,13 @@
+             tex->_gpuReadOnly = ((root->_gpuAccessMask & 2u) == 0u);
+             if (wantUbwc4) {
+                 tex->_layout = NM_LAYOUT_UBWC_4;
++                // A re-wrapped companion has no retired linear view. Keep only the
++                // validated original mapping geometry until an attached sink needs it.
++                if (!wantRo && root->_ubwcAnchorSurfaceId == surfId && root->_iosurfaceId != surfId) {
++                    tex->_dpLinearRange = p0PhysRange;
++                    tex->_dpLinearStride = (uint32_t)bpr;
++                    tex->_dpLinearPinBytes = totalPinBytes;
++                }
+             } else if (wsUbwcDeferCandidate) {
+                 tex->_wsUbwcCandidate = YES;
+                 tex->_nonNativeScanout = (!nativeSize && !nm_v2_is_window_server_proc());
+--- a/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
++++ b/objc/NativeAdrenoMetalV2/NativeMetalV2FFI.h
+@@ -215,6 +215,7 @@
+ void nm_v2_batch_destroy(NmV2CommandBatch *batch);
+ uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch);
+ int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
++int32_t nm_v2_batch_merge_dp_mirror_from(NmV2Device *dev, NmV2CommandBatch *dst, NmV2CommandBatch *src, uint32_t session);
+ 
+ int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,
+                                      uint16_t dst_kind, uint16_t dst_flags, uint64_t dst_offset,
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -531,6 +531,7 @@
+         width: u32,
+         height: u32,
+         rot_mode: u8,
++        dp_session: u32,
+     },
+     BlitCopyBufferToTexture {
+         src_buf: NmResourceToken,
+@@ -961,6 +962,96 @@
+     #[inline]
+     pub fn op_count(&self) -> usize {
+         self.ops.len()
++    }
++
++    /// Only accept our complete, still-unsubmitted barrier / A2D / barrier suffix.
++    /// Lease-only bindings and an empty load pass do not produce a new image.
++    pub fn append_dp_mirror_from<F>(&mut self, suffix: &mut Self, session: u32, root: F) -> bool
++    where F: Fn(NmResourceToken) -> u64 {
++        let [PlannedOp::ExplicitBarrier { flush_cache: true, invalidate_cache: true, .. },
++             PlannedOp::BlitCopyTexture { src, dst, width, height, rot_mode: 0, dp_session: 0 },
++             PlannedOp::ExplicitBarrier { flush_cache: true, invalidate_cache: true, .. }]
++            = suffix.ops.as_slice() else { return false };
++        let (src_root, dst_root) = (root(*src), root(*dst));
++        if session == 0 || src_root == dst_root || *width == 0 || *height == 0 { return false; }
++
++        // Walk backwards to the most recent producer. A later write to the
++        // anchor supersedes the pending resolve even through a sibling view.
++        let mut drawn = false;
++        let mut produced = false;
++        for &op in self.ops.iter().rev() {
++            let written = match op {
++                PlannedOp::EndPass { .. } => { drawn = false; continue; }
++                PlannedOp::DrawPrimitives { vertex_count, instance_count, .. } => {
++                    drawn |= vertex_count != 0 && instance_count != 0;
++                    continue;
++                }
++                PlannedOp::DrawIndexedPrimitives { index_count, instance_count, .. } => {
++                    drawn |= index_count != 0 && instance_count != 0;
++                    continue;
++                }
++                PlannedOp::BeginPass { desc: Some(index), .. } => {
++                    let mut hit = false;
++                    for att in &self.arenas.pass_descs[index as usize].color_attachments {
++                        let output = drawn || att.load_action == LoadAction::Clear;
++                        let store = matches!(att.store_action, StoreAction::Store | StoreAction::StoreAndMultisampleResolve);
++                        let resolve = matches!(att.store_action, StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve);
++                        let color = root(att.texture);
++                        if color == dst_root { return false; }
++                        if color == src_root {
++                            if !output || !store { return false; }
++                            hit = true;
++                        }
++                        if let Some(tok) = att.resolve_texture {
++                            let resolved = root(tok);
++                            if resolved == dst_root { return false; }
++                            if resolved == src_root {
++                                if !output || !resolve { return false; }
++                                hit = true;
++                            }
++                        }
++                    }
++                    drawn = false;
++                    if hit { produced = true; break; }
++                    continue;
++                }
++                PlannedOp::DispatchCompute { groups, bound_resources, .. } if !groups.contains(&0) => {
++                    let mut hit = false;
++                    for &(tok, flags) in bound_resources.of(&self.arenas.resource_refs) {
++                        if flags & ACCESS_WRITE == 0 { continue; }
++                        if root(tok) == dst_root { return false; }
++                        hit |= root(tok) == src_root;
++                    }
++                    if hit { produced = true; break; }
++                    continue;
++                }
++                PlannedOp::BlitClearTexture { dst, .. } |
++                PlannedOp::BlitCopyTexture { dst, .. } |
++                PlannedOp::BlitCopyBufferToTexture { dst_tex: dst, .. } => root(dst),
++                _ => continue,
++            };
++            if written == dst_root { return false; }
++            if written == src_root { produced = true; break; }
++        }
++        if !produced { return false; }
++        if let PlannedOp::BlitCopyTexture { dp_session, .. } = &mut suffix.ops[1] {
++            *dp_session = session;
++        }
++        self.append_from(suffix).is_ok()
++    }
++
++    /// Inspect the final, coalesced plan. A later producer, even one with no
++    /// proof of its own, stops the proof chain. Never borrow a prior segment.
++    pub fn dp_mirror_tail(&self) -> impl Iterator<Item = (NmResourceToken, NmResourceToken, u32)> + '_ {
++        self.ops.iter().rev().take_while(|op| matches!(op,
++            PlannedOp::ExplicitBarrier { .. } | PlannedOp::FenceSync { .. } |
++            PlannedOp::SignalEvent { .. } | PlannedOp::UseResource { .. } |
++            PlannedOp::PresentDrawable { .. } | PlannedOp::PresentScanout { .. } |
++            PlannedOp::BlitCopyTexture { dp_session: 1.., .. }
++        )).filter_map(|op| match *op {
++            PlannedOp::BlitCopyTexture { src, dst, dp_session, .. } => Some((src, dst, dp_session)),
++            _ => None,
++        })
+     }
+ 
+     /// Coalesce all recorded commands, arenas, leases, and pass metadata from `other` onto the
+@@ -3171,6 +3262,7 @@
+             width,
+             height,
+             rot_mode: rot_mode & 3,
++            dp_session: 0,
+         });
+     }
+ 
+@@ -8363,6 +8455,7 @@
+                     width,
+                     height,
+                     rot_mode,
++                    dp_session: _,
+                 } => {
+                     let src_idx = ensure_res(src, &mut resources, res_index_by_id)?;
+                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
+--- a/rust/backend-xnu-adreno/src/lib.rs
++++ b/rust/backend-xnu-adreno/src/lib.rs
+@@ -2623,6 +2623,25 @@
+         );
+         self.last_failed_rollback_token = previous;
+         result
++    }
++
++    /// Post-submit receipt for one A2D resolve. BO handles are local to this
++    /// user client. The kernel verifies both against its own job and fence.
++    pub fn note_dp_mirror(&mut self, comp: NmResourceToken, linear: NmResourceToken, fence: u64, session: u32) {
++        if session == 0 || fence == 0 || fence > u64::from(u32::MAX) || comp == linear { return; }
++        let handle = |tok: NmResourceToken| {
++            self.bos.get(&tok.id).filter(|b| b.token == tok && b.is_imported &&
++                b.descriptor.visibility.gpu_access_mask & map_perm::WRITE != 0).map(|b| b.handle)
++        };
++        let (Some(src), Some(dst)) = (handle(comp), handle(linear)) else { return };
++        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
++        text[..4].copy_from_slice(b"DPMR");
++        text[4..12].copy_from_slice(&src.to_le_bytes());
++        text[12..16].copy_from_slice(&(fence as u32).to_le_bytes());
++        text[16..20].copy_from_slice(&session.to_le_bytes());
++        let req = NativeAdrenoAbiMetadata { handle: dst, bytes: 20, reserved: 0, text };
++        // A dropped receipt only suppresses the external frame.
++        let _ = self.transport.call_tunnel(method::SET_METADATA, as_bytes(&req), &mut []);
+     }
+ 
+     fn send_scanout_link(
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -5144,6 +5144,29 @@
+ }
+ 
+ #[unsafe(no_mangle)]
++pub extern "C" fn nm_v2_batch_merge_dp_mirror_from(
++    dev: *mut NmV2Device,
++    dst: *mut NmV2CommandBatch,
++    src: *mut NmV2CommandBatch,
++    session: u32,
++) -> i32 {
++    guard_ffi(|| {
++        if dev.is_null() || dst.is_null() || src.is_null() || core::ptr::eq(dst, src) {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let (d, target, suffix) = unsafe { (&*dev, &*dst, &*src) };
++        if target.owner_device_id != d.device_id || suffix.owner_device_id != d.device_id {
++            return NM_V2_ERR_INVALID_ARG;
++        }
++        let Ok(mut dp) = target.plan.lock() else { return NM_V2_ERR_FAULT };
++        let Ok(mut sp) = suffix.plan.lock() else { return NM_V2_ERR_FAULT };
++        let Ok(views) = d.view_root_mirror.read() else { return NM_V2_ERR_FAULT };
++        let merged = dp.append_dp_mirror_from(&mut sp, session, |tok| views.get(&tok.id).copied().unwrap_or(tok.id));
++        if merged { NM_V2_OK } else { NM_V2_ERR_PLAN }
++    })
++}
++
++#[unsafe(no_mangle)]
+ pub extern "C" fn nm_v2_batch_merge_from(
+     dst: *mut NmV2CommandBatch,
+     src: *mut NmV2CommandBatch,
+@@ -10627,6 +10650,8 @@
+         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
+         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
+         // plan to the pool, drain freed-BO LRZ invalidations, and lazily allocate the LRZ & VSC BOs.
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        let mut dp_receipts: Vec<_> = taken_plan.dp_mirror_tail().collect();
+         let oq_scratch = taken_plan.oq_scratch();
+         let mut prepared_vecs_opt = Some(d.checkout_prepared_vecs());
+         let mut plan_to_checkin: Option<CommandPlan> = None;
+@@ -12337,6 +12362,18 @@
+         }
+ 
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        if !dp_receipts.is_empty() {
++            // Resolve view tokens while pinned. Require both root writes on
++            // this submission, in addition to the marked, final A2D opcode.
++            for (src, dst, _) in &mut dp_receipts {
++                *src = g.root_bo_token(*src);
++                *dst = g.root_bo_token(*dst);
++            }
++            let writable = |tok| scoped_imports.iter().any(|e| e.token == tok && e.is_write);
++            dp_receipts.retain(|&(src, dst, _)| src != dst && writable(src) && writable(dst));
++        }
++
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         if seg_res.segment_count == 0
+             && !disable_empty_batch_elide
+             && g.last_submitted_fence > 0
+@@ -12381,6 +12418,7 @@
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         let fence = {
+             let submit_res = if seg_res.segment_count == 0 {
++                dp_receipts.clear();
+                 // Empty batch: emit a minimal CP_NOP IB so fence ordering still advances cleanly.
+                 let nop = [0x7010_0001u32, 0u32];
+                 let r = g
+@@ -12561,6 +12599,7 @@
+                     || (skip_huge_words > 0 && all_words.len() > skip_huge_words);
+                 let nop = [0x7010_0001u32, 0u32];
+                 let submit_segs: Vec<IbSubmitSegment<'_>> = if use_nop {
++                    dp_receipts.clear();
+                     if dump_commit && ((skip_compute && has_compute) || (skip_shaders && has_shaders)) {
+                         eprintln!("[NM-V2-RUST] COMMIT-SKIPPED shader IB (cs={} rp={}) -> CP_NOP", has_compute, has_render);
+                     }
+@@ -12712,6 +12751,13 @@
+         g.submitted_fences.insert(fence.value, fence);
+         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+         d.submitted_fence.store(g.last_submitted_fence, Ordering::Release);
++        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
++        for (i, &(src, dst, session)) in dp_receipts.iter().enumerate() {
++            // Newest first. Only the last resolve of either root can publish.
++            if !dp_receipts[..i].iter().any(|&(s, t, _)| s == src || t == dst || t == src || s == dst) {
++                g.backend.note_dp_mirror(src, dst, fence.value, session);
++            }
++        }
+         d.drain_pending_destroys(&mut g, true, None);
+         unsafe {
+             *out_fence_value = fence.value;

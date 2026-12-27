@@ -1,0 +1,77 @@
+Subject: [TB710FU] Synchronize NMV2Library function lookups and publication
+
+Origin-Commit: 2c77683af35a7757dd4d60176b4c3a377e9b654d
+Upstream-Ref: UniXNU/NativeMetal@2c77683af35a7757dd4d60176b4c3a377e9b654d
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -22049,7 +22049,13 @@
+ - (id<MTLDevice>)device { return _device; }
+ - (MTLLibraryType)type { return _libraryType; }
+ - (NSString *)installName { return _installName; }
+-- (NSArray<NSString *> *)functionNames { return _functions.allKeys ?: @[]; }
++- (NSArray<NSString *> *)functionNames {
++    NSArray<NSString *> *names = nil;
++    NMV2_LOCK_RAW(_appleLibLock) {
++        names = [_functions.allKeys copy];
++    }
++    return names ?: @[];
++}
+ - (NSArray<NSString *> *)externFunctionNames {
+     if (_externFunctionNames.count > 0) return [_externFunctionNames copy];
+     if (_appleLibrary && [_appleLibrary respondsToSelector:@selector(externFunctionNames)]) {
+@@ -22082,20 +22088,28 @@
+ - (id<MTLFunction>)newFunctionWithName:(NSString *)functionName {
+     // Contract 7 strict honesty: NEVER fabricate dummy functions (#179.4).
+     if (!functionName) return nil;
+-    NMV2Function *proto = _functions[functionName];
+-    if (!proto) {
+-        id appleLib = nil;
+-        NMV2_LOCK_RAW(_appleLibLock) { appleLib = _appleLibrary; }
+-        if (appleLib && [appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
+-            id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(
+-                appleLib, @selector(newFunctionWithName:), functionName);
+-            const SEL wrapSel = sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
+-            if (appleFn && [_device respondsToSelector:wrapSel]) {
+-                id<MTLFunction> wrapped = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
+-                    _device, wrapSel, appleFn, (MTLFunctionType)0, "NMV2Library.newFunctionWithName:");
+-                if ([wrapped isKindOfClass:[NMV2Function class]]) {
+-                    proto = (NMV2Function *)wrapped;
+-                    _functions[functionName] = proto;
++    NMV2Function *proto = nil;
++    id appleLib = nil;
++    NMV2_LOCK_RAW(_appleLibLock) {
++        proto = _functions[functionName];
++        if (!proto) appleLib = _appleLibrary;
++    }
++    if (!proto && appleLib && [appleLib respondsToSelector:@selector(newFunctionWithName:)]) {
++        id appleFn = ((id (*)(id, SEL, NSString *))objc_msgSend)(
++            appleLib, @selector(newFunctionWithName:), functionName);
++        const SEL wrapSel = sel_registerName("_nmV2WrapAppleFunction:functionType:sourceName:");
++        if (appleFn && [_device respondsToSelector:wrapSel]) {
++            id<MTLFunction> wrapped = ((id (*)(id, SEL, id, MTLFunctionType, const char *))objc_msgSend)(
++                _device, wrapSel, appleFn, (MTLFunctionType)0, "NMV2Library.newFunctionWithName:");
++            if ([wrapped isKindOfClass:[NMV2Function class]]) {
++                NMV2_LOCK_RAW(_appleLibLock) {
++                    NMV2Function *existing = _functions[functionName];
++                    if (existing) {
++                        proto = existing;
++                    } else {
++                        proto = (NMV2Function *)wrapped;
++                        _functions[functionName] = proto;
++                    }
+                 }
+             }
+         }
+@@ -22128,7 +22142,10 @@
+         if (error) *error = nm_make_library_error(MTLLibraryErrorFunctionNotFound, @"functionName is nil");
+         return nil;
+     }
+-    NMV2Function *proto = _functions[functionName];
++    NMV2Function *proto = nil;
++    NMV2_LOCK_RAW(_appleLibLock) {
++        proto = _functions[functionName];
++    }
+     if (!proto) {
+         if (error) {
+             *error = nm_make_library_error(

@@ -1,0 +1,25 @@
+Subject: [PATCH] tb710fu: retain the verified macOS Data mount until init is suspended
+
+Origin-Commit: 8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Upstream-Ref: yzddmr6/onepluspad-2pro-macos@8ba1bacd308cd8c9f370867ffa0f331450a854c4
+Reference: kernel/patches/xnu-12377.121.6/local/vfs-keep-the-SystemOS-and-Data-mounts-until-shutdown.patch
+Target: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a, macos-owner-data-firmlinks.patch
+
+The profile already protects the read-only root pair in macos-union-shutdown.
+Its macOS-specific owner Data mount uses mount(2), so it otherwise participates
+in the first, non-system unmount pass while init still uses the firmlinks.
+Use the normal system-mount lifetime for this validated volume. Leave sync,
+the final unmount pass and all other mounts alone.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9424,6 +9424,8 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (actual != device || (vfs_flags(data_mount) & MNT_RDONLY) ||
+ 	    strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) error = EINVAL;
+ 	if (!error) native_owner_data_stage = 4;
++	/* Data backs /private until proc_shutdown(FALSE) suspends init. */
++	if (!error) vfs_setmntsystem(data_mount);
+ 	if (!error) error = native_owner_data_firmlinks(vfs_context_current());
+ 	if (!error) native_owner_data_stage = 5;
+ 	if (!error) {
