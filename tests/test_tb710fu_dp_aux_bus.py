@@ -23,6 +23,8 @@ static uint32_t wrap[1024], branch[1024], pins[2048], se[4096], votes;
 static uint8_t chip[256], indexReg;
 static unsigned writes, commands, delayed, faults, cancel, aborts;
 static bool active = true;
+static bool refuseMask, refuseUnmask, wrongOrientation;
+static unsigned masks, unmasks, waitPolls;
 static bool current() { return active; }
 static void IODelay(unsigned us) { delayed += us; }
 static uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t v) {
@@ -40,9 +42,15 @@ static bool map_region(uint64_t addr, uint64_t size, Region &r) {
 static uint32_t rd32(const Region &r, uint32_t reg) {
     if (r.regs == se) {
         assert((votes & 0x23c0000) == 0x23c0000 && !(branch[0x284/4] >> 31) && !wrap[0x154/4]);
+        if (reg == GENI_M_IRQ_STATUS && waitPolls) { --waitPolls; return 0; }
         if (reg == GENI_RX_FIFO) se[GENI_RX_FIFO_STATUS/4] = 0;
     }
     return r.regs[reg/4];
+}
+static void updateSwitch() {
+    if (indexReg != 3) return;
+    chip[7] = (chip[3] & 0x60) ? (chip[4] & 0x80 ? 0x84 : 0x48) : 0;
+    if (chip[7] && wrongOrientation) chip[7] ^= 0xcc;
 }
 // A pin-level WCD peer. Decode START, repeated START, data, ACK, and STOP
 // on the actual GPIO path. No direct register callbacks from the driver.
@@ -77,7 +85,7 @@ static void pinWrite(uint32_t off, uint32_t v) {
                 } else if (byteNo == 1) indexReg = uint8_t(octet);
                 else {
                     chip[indexReg] = uint8_t(octet);
-                    if (indexReg == 3) chip[7] = (chip[3] & 0x60) ? (chip[4] & 0x80 ? 0x84 : 0x48) : 0;
+                    updateSwitch();
                 }
             } else { assert(data); reading = false; }
             ++byteNo;
@@ -97,15 +105,34 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
     ++writes;
     auto &irq = se[GENI_M_IRQ_STATUS/4];
     switch (reg) {
+    case GENI_SE_IRQ_EN:
+        if (value == 0xbu) {
+            assert(se[reg/4] == 0xfu);
+            if (refuseMask) return;
+            ++masks;
+        } else {
+            assert(value == 0xfu && se[reg/4] == 0xbu);
+            assert(!se[GENI_SCL_COUNTERS/4] && se[GENI_CLK_CFG/4] == 0x71);
+            assert(se[GENI_TX_PACK0/4] == 0x987 && !se[GENI_M_IRQ_EN/4]);
+            if (refuseUnmask) return;
+            ++unmasks;
+        }
+        se[reg/4] = value;
+        break;
     case GENI_M_IRQ_CLEAR:
         assert(value == irq && value != UINT32_MAX);
         irq = 0; break;
     case GENI_M_CMD0:
+        assert(!(se[GENI_SE_IRQ_EN/4] & GENI_SE_M_IRQ_EN));
+        if (se[GENI_SE_IRQ_EN/4] == 0xbu) assert(se[GENI_SCL_COUNTERS/4] == 0xa0301a);
         assert(((value >> 9) & 0x7f) == 0xe);
         ++commands;
         if (faults == 1) { irq = GENI_M_CMD_FAILURE; break; }
         if (faults == 2) { se[TB710FU_GENI_STATUS/4] = 1; break; }
         if ((value >> 27) == GENI_OP_READ) {
+            // At 100 kHz each address/data byte including ACK takes 90 us.
+            // Model wire time in 20 us poll ticks, rounded up per phase.
+            if (se[GENI_SE_IRQ_EN/4] == 0xb) waitPolls = 9;
             se[GENI_RX_FIFO/4] = chip[indexReg];
             se[GENI_RX_FIFO_STATUS/4] = 1;
             irq = GENI_M_CMD_DONE;
@@ -116,9 +143,10 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
         break;
     case GENI_TX_FIFO:
         indexReg = uint8_t(value);
+        if (se[GENI_SE_IRQ_EN/4] == 0xb) waitPolls = se[GENI_TX_LEN/4] == 2 ? 14 : 9;
         if (se[GENI_TX_LEN/4] == 2) {
             chip[indexReg] = uint8_t(value >> 8);
-            if (indexReg == 3) chip[7] = (chip[3] & 0x60) ? (chip[4] & 0x80 ? 0x84 : 0x48) : 0;
+            updateSwitch();
         }
         irq = GENI_M_CMD_DONE;
         break;
@@ -134,6 +162,25 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
     }
 }
 #include "Tb710fuDpAuxBus.h"
+// R19, seq 1 and 2, both cable orientations. The SE register snapshot
+// comes from the device. All WCD/SBU responses below are simulated.
+static void r19Bus() {
+    votes = 0x473c43ff;
+    pins[0] = pins[1024] = 0x2007;
+    pins[1] = pins[1025] = 1;
+    pins[2] = pins[1026] = 0x702;
+    branch[0x284/4] = 0x4000;
+    branch[0x2a4/4] = 0x21;
+    branch[0x2ac/4] = 1;
+    se[GENI_FW_REVISION/4] = 0x304;
+    se[GENI_IF_DISABLE/4] = se[0x7c/4] = 0;
+    se[GENI_CLK_CFG/4] = 0x71;
+    se[GENI_SCL_COUNTERS/4] = 0;
+    se[GENI_SE_IRQ_EN/4] = 0xf;
+    se[GENI_DMA_MODE/4] = se[TB710FU_GENI_GSI_EVENT_EN/4] = 0;
+    se[TB710FU_GENI_STATUS/4] = se[GENI_M_IRQ_STATUS/4] = se[TB710FU_GENI_S_IRQ_STATUS/4] = 0;
+    se[GENI_TX_FIFO_STATUS/4] = se[GENI_RX_FIFO_STATUS/4] = 0;
+}
 static void reject(uint32_t &reg, uint32_t bad) {
     const auto saved = reg;
     reg = bad;
@@ -266,6 +313,80 @@ int main() {
         assert(starts > stops && !selected && pins[0] == 0x2007 && pins[1024] == 0x2007);
     }
     assert(writes == before); // GPIO trials never write GENI registers.
+
+    r19Bus();
+    writes = commands = 0;
+    const unsigned originalEdges = edges;
+    assert(tb710fu_dp_aux_run(0, current, 1, false) == 2 && !writes);
+    reject(se[GENI_SE_IRQ_EN/4], 0xb);
+    reject(se[GENI_SE_IRQ_EN/4], 0x1f);
+    reject(se[GENI_DMA_MODE/4], 1);
+    reject(se[TB710FU_GENI_GSI_EVENT_EN/4], 1);
+    reject(se[TB710FU_GENI_STATUS/4], 1);
+    reject(se[TB710FU_GENI_STATUS/4], 0x1000);
+    reject(se[GENI_M_IRQ_STATUS/4], 1);
+    reject(se[TB710FU_GENI_S_IRQ_STATUS/4], 1);
+    reject(se[GENI_TX_FIFO_STATUS/4], 1);
+    reject(se[GENI_RX_FIFO_STATUS/4], 1);
+    reject(branch[0x2ac/4], 0x101);
+    assert(!commands && originalEdges == edges);
+    refuseMask = true;
+    assert(!tb710fu_dp_aux_claim(0, current) && !commands && !masks);
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot,"error=irq_readback") && strstr(snapshot,"mismatch=e1c/b/f"));
+    assert(se[GENI_SE_IRQ_EN/4] == 15 && !se[GENI_SCL_COUNTERS/4]);
+    refuseMask = false;
+    for (unsigned flip = 0; flip < 2; ++flip) {
+        for (unsigned gpio = 0; gpio < 2; ++gpio) {
+            const unsigned prior = writes;
+            assert(tb710fu_dp_aux_run(flip, current, 2, gpio) == 2);
+            const unsigned began = delayed;
+            assert(tb710fu_dp_aux_run(flip, current, 3, gpio) == 1);
+            if (!gpio) assert(delayed - began > 20000 && delayed - began < 48000);
+            assert(chip[7] == (flip ? 0x84 : 0x48) && se[GENI_SE_IRQ_EN/4] == 15);
+            assert(!se[GENI_SCL_COUNTERS/4] && se[GENI_CLK_CFG/4] == 0x71);
+            assert(tb710fu_dp_aux_restore() && chip[3] == 0x98 && chip[4] == 0x14);
+            assert(se[GENI_SE_IRQ_EN/4] == 15 && masks == unmasks);
+            assert(gpio ? writes == prior : writes > prior);
+        }
+    }
+    assert(masks == 6);
+    wrongOrientation = true;
+    const unsigned failedBegin = delayed;
+    const int rejected = tb710fu_dp_aux_claim(0, current);
+    if (rejected) {
+        tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+        fprintf(stderr, "Failed undo: rc=%d after %u us, %s\n", rejected, delayed-failedBegin, snapshot);
+    }
+    assert(!rejected && delayed - failedBegin > 48000 && delayed - failedBegin < 96000);
+    assert(!chip[0] && !chip[0x25] && !chip[0x29] && !chip[0x81] && !chip[0x80]);
+    assert(se[GENI_SE_IRQ_EN/4] == 15 && !se[GENI_SCL_COUNTERS/4] && masks == unmasks);
+    assert(chip[3] == 0x98 && chip[4] == 0x14 && chip[7] == 0);
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot,"en_sel_mg=98/14/00->f8/54/84") && strstr(snapshot,"pending=0"));
+    wrongOrientation = false;
+    chip[0x19] = 0x1d;
+    assert(!tb710fu_dp_aux_claim(0, current));
+    tb710fu_dp_aux_report(snapshot, sizeof(snapshot));
+    assert(strstr(snapshot,"last_read=419/1d") && chip[3] == 0x98);
+    chip[0x19] = 5;
+    refuseUnmask = true;
+    assert(tb710fu_dp_aux_run(0, current, 2, false) == -1);
+    assert(se[GENI_SE_IRQ_EN/4] == 11 && Tb710fuDpAuxBus::config.pending);
+    refuseUnmask = false;
+    se[GENI_SE_IRQ_EN/4] = 4; // Replaced by a different owner.
+    before = writes;
+    assert(!tb710fu_dp_aux_restore() && writes == before);
+    se[GENI_SE_IRQ_EN/4] = 11;
+    assert(tb710fu_dp_aux_restore() && masks == unmasks && se[GENI_SE_IRQ_EN/4] == 15);
+    faults = 1;
+    assert(!tb710fu_dp_aux_claim(1, current) && masks == unmasks);
+    assert(se[GENI_SE_IRQ_EN/4] == 15 && !se[GENI_SCL_COUNTERS/4]);
+    faults = 2;
+    assert(tb710fu_dp_aux_claim(1, current) == -1);
+    assert(se[GENI_SE_IRQ_EN/4] == 11 && !tb710fu_dp_aux_restore());
+    se[TB710FU_GENI_STATUS/4] = 0;
+    assert(tb710fu_dp_aux_restore() && masks == unmasks && se[GENI_SE_IRQ_EN/4] == 15);
     return 0;
 }
 """

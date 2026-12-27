@@ -16,6 +16,7 @@ struct Bus {
     bool (*read)(void *, uint8_t, uint8_t *);
     bool (*write)(void *, uint8_t, uint8_t);
     void (*delayUs)(unsigned);
+    void (*beforeUndo)(void *) = nullptr;
 };
 
 struct State {
@@ -197,6 +198,8 @@ static inline int claim(State &s, const Bus &b, bool reverse, bool (*current)())
     if (enter(s, b) && (!s.pagePending || (leave(s, b, true) && current() && enter(s, b))) &&
         setRoute(s, b, reverse, current) && leave(s, b, true) && current())
         return 1;
+    // Preserve the failed readback before rollback inspects the switch again.
+    if (b.beforeUndo) b.beforeUndo(b.ctx);
     return restore(s, b) ? 0 : -1;
 }
 

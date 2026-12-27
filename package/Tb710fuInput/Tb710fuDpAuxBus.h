@@ -12,9 +12,12 @@ constexpr uint32_t kClkSel = 0x7cu;
 constexpr uint32_t kConfig[] = {
     GENI_TX_PACK0, GENI_TX_PACK1, GENI_RX_PACK0, GENI_RX_PACK1,
     GENI_BYTE_GRAN, GENI_TX_WATERMARK, GENI_TX_LEN, GENI_RX_LEN, GENI_M_IRQ_EN,
-    GENI_CLK_CFG, GENI_SCL_COUNTERS, kClkSel
+    GENI_CLK_CFG, GENI_SCL_COUNTERS, kClkSel, GENI_SE_IRQ_EN
 };
 constexpr unsigned kCount = sizeof(kConfig) / sizeof(kConfig[0]);
+// The IRQ gate is always restored last, after the polled engine is idle.
+constexpr unsigned kClk = kCount - 4, kSclTiming = kCount - 3, kSel = kCount - 2, kIrq = kCount - 1;
+constexpr uint32_t kFifoIrqs = 0x0fu;
 static Tb710fuDpAux::State state;
 static bool switchPending, switchGpio;
 static const char *reason;
@@ -37,6 +40,7 @@ static struct {
     Engine before;
     uint32_t votes, branch, dfs, src, pins[2], io[2], irq[2], timing, activeClk, activeScl;
     uint32_t count, fault, failedReg, failedDir, page, seen, first[10], last[10];
+    uint32_t mismatch, expected, observed, pollIrq, lastRead, lastValue;
     const char *failure;
     bool sampled, gpio, released, restored;
 } diag;
@@ -49,7 +53,8 @@ struct Session {
     Region wrap, branch, pins, se;
     GeniI2c geni;
     unsigned delays;
-    bool gpio, cleanup, lost;
+    uint32_t inheritedIrq;
+    bool gpio, cleanup, lost, undoing;
 
     bool open() {
         if (!map_region(TB710FU_GCC_WRAP1_CBCR_BASE, 0x1000u, wrap) ||
@@ -71,6 +76,9 @@ struct Session {
             diag.src = source(diag.dfs);
             diag.before = sample();
             diag.sampled = true;
+            inheritedIrq = diag.before.irq;
+        } else {
+            inheritedIrq = config.pending ? config.before[kIrq] : rd32(se, GENI_SE_IRQ_EN);
         }
         return true;
     }
@@ -127,7 +135,13 @@ struct Session {
         if (!clocks()) return false;
         const Engine e = sample();
         if (((e.fw >> 8) & 0xffu) != GENI_PROTO_I2C || (e.iface & 1u)) return blocked("not_fifo_i2c");
-        if (e.dma || e.gsi || e.irq) return blocked("dma_or_irq");
+        // Linux geni_se_init() enables all four outputs even for FIFO
+        // mode. This is a gate, not pending status. Only accept the two
+        // known idle handoffs. Never take a partially configured IRQ path.
+        if (e.dma || e.gsi || (inheritedIrq && inheritedIrq != kFifoIrqs))
+            return blocked("dma_or_irq");
+        const uint32_t gate = config.pending ? config.expected[kIrq] : inheritedIrq;
+        if (e.irq != gate) return mismatch(kIrq, gate, e.irq, "irq_changed");
         if ((e.status & 0x1001u) || e.si || e.mi ||
             GENI_TX_FIFO_WORDS(e.tx) || GENI_RX_FIFO_WORDS(e.rx)) return blocked("busy");
         if (e.clk == UINT32_MAX || e.scl == UINT32_MAX || e.sel == UINT32_MAX)
@@ -257,9 +271,20 @@ struct Session {
         if (!high(kSda) || !high(kScl)) return blocked("stop");
         return ok;
     }
+    bool mismatch(unsigned i, uint32_t wanted, uint32_t got, const char *why) const {
+        if (!diag.mismatch) {
+            diag.mismatch = kConfig[i];
+            diag.expected = wanted;
+            diag.observed = got;
+        }
+        return blocked(why);
+    }
     bool unchanged() const {
-        for (unsigned i = 0; i < kCount; ++i)
-            if (rd32(se, kConfig[i]) != config.expected[i]) return blocked("config_changed");
+        for (unsigned i = 0; i < kCount; ++i) {
+            const uint32_t actual = rd32(se, kConfig[i]);
+            if (actual != config.expected[i])
+                return mismatch(i, config.expected[i], actual, "config_changed");
+        }
         return true;
     }
     bool release() {
@@ -270,7 +295,13 @@ struct Session {
         if (!ready(false) || !unchanged()) return false;
         for (unsigned i = 0; i < kCount; ++i) {
             if (config.expected[i] == config.before[i]) continue;
+            // Do not re-enable the master interrupt until every saved
+            // word has read back and no command or interrupt is pending.
+            if (i == kIrq && (!ready(false) || !unchanged())) return false;
             wr32(se, kConfig[i], config.before[i]);
+            const uint32_t actual = rd32(se, kConfig[i]);
+            if (actual != config.before[i])
+                return mismatch(i, config.before[i], actual, "restore_readback");
             config.expected[i] = config.before[i];
         }
         config.pending = !unchanged();
@@ -294,28 +325,42 @@ struct Session {
         put(this, kConfig[index], target);
         const uint32_t now = rd32(se, kConfig[index]);
         if (now == config.before[index]) config.expected[index] = now;
-        return now == target || blocked("clock_readback");
+        return now == target || mismatch(index, target, now, "clock_readback");
     }
     bool prepare(bool (*current)() = nullptr) {
         if (gpio) return takePins(current);
         if (!ready(false)) return false;
         for (unsigned i = 0; i < kCount; ++i) {
             const uint32_t value = rd32(se, kConfig[i]);
-            if (value == UINT32_MAX) return blocked("config_unreadable");
+            if (value == UINT32_MAX) return mismatch(i, 0, value, "config_unreadable");
             config.before[i] = config.expected[i] = value;
         }
         if (!ready(false) || !unchanged() || (current && !current())) return false;
-        const uint32_t clk = config.before[kCount-3], scl = config.before[kCount-2];
-        if (!(clk & 1u) || !scl) {
+        const uint32_t clk = config.before[kClk], scl = config.before[kSclTiming];
+        const bool needTiming = !(clk & 1u) || !scl;
+        if (needTiming) {
             // Linux i2c-qcom-geni: standard mode on the 19.2 MHz XO.
             // Never change a parent, a DFS table, or an active serial clock.
             uint32_t dfs, confirm;
             const uint32_t cfg = source(dfs);
-            if ((cfg & 0x3f1fu) != 1u || (config.before[kCount-1] & 7u) ||
+            if ((cfg & 0x3f1fu) != 1u || (config.before[kSel] & 7u) ||
                 source(confirm) != cfg || dfs != confirm) return blocked("clock_source");
-            config.pending = true;
-            if (!clockWord(kCount-2, (scl & 0xc0000000u) | (10u << 20) | (12u << 10) | 26u) ||
-                !clockWord(kCount-3, (clk & ~0xfff1u) | 0x71u)) return false;
+        }
+        if (!unchanged() || !ready(false) || (current && !current())) return false;
+        config.pending = true;
+        // Same polling model as BacklightPm. Mask only the command source
+        // that we poll. Leave the slave and DMA gates exactly as found.
+        const uint32_t poll = inheritedIrq & ~GENI_SE_M_IRQ_EN;
+        if (poll != inheritedIrq) {
+            wr32(se, GENI_SE_IRQ_EN, poll);
+            const uint32_t actual = rd32(se, GENI_SE_IRQ_EN);
+            if (actual != poll) return mismatch(kIrq, poll, actual, "irq_readback");
+            config.expected[kIrq] = poll;
+        }
+        if (!cleanup) diag.pollIrq = poll;
+        if (needTiming) {
+            if (!clockWord(kSclTiming, (scl & 0xc0000000u) | (10u << 20) | (12u << 10) | 26u) ||
+                !clockWord(kClk, (clk & ~0xfff1u) | 0x71u)) return false;
             if (!cleanup) diag.timing = 1;
         }
         if (!ready() || !unchanged() || (current && !current())) return false;
@@ -323,7 +368,6 @@ struct Session {
             diag.activeClk = rd32(se, GENI_CLK_CFG);
             diag.activeScl = rd32(se, GENI_SCL_COUNTERS);
         }
-        config.pending = true;
         const GeniIo io{get, put, this};
         return geni_i2c_prepare(&geni, &io, 0x0e, nullptr) == 0 || blocked("geni_prepare");
     }
@@ -360,7 +404,10 @@ struct Session {
             return false;
         }
         if (!reg) diag.page = value;
-        if (diag.page == 4 && !write) {
+        if (undoing || write || !reg) return true;
+        diag.lastRead = (diag.page << 8) | reg;
+        diag.lastValue = value;
+        if (diag.page == 4) {
             for (unsigned i = 0; i < sizeof(switchRegs); ++i) {
                 if (switchRegs[i] != reg) continue;
                 if (!(diag.seen & (1u << i))) diag.first[i] = value;
@@ -392,7 +439,15 @@ struct Session {
             [](void *ctx, uint8_t reg, uint8_t v) {
                 return static_cast<Session *>(ctx)->transfer(reg, v, true);
             },
-            [](unsigned us) { IODelay(us); }};
+            [](unsigned us) { IODelay(us); },
+            [](void *ctx) {
+                auto &s = *static_cast<Session *>(ctx);
+                s.undoing = true;
+                // A late switch rejection still needs a full, bounded
+                // restore, just like a normal detach. Keep the per-command
+                // deadline and ownership checks in force throughout.
+                s.delays = 0;
+            }};
     }
 };
 } // namespace Tb710fuDpAuxBus
@@ -475,7 +530,7 @@ extern "C" void tb710fu_dp_aux_report(char *buf, unsigned size)
              "fw=%x if=%x sel=%x clk=%x scl=%x dma=%x gsi=%x irq=%x status=%x mi=%x si=%x fifo=%x/%x "
              "configured=%u used=%x/%x transfers=%u error=%s at=%x write=%u fault=%x "
              "seen=%x id=%02x%02x%02x%02x fn=%x usb=%x dpdm=%x en_sel_mg=%02x/%02x/%02x->%02x/%02x/%02x "
-             "page=%x released=%u restored=%u pending=%u",
+             "page=%x released=%u restored=%u pending=%u poll_irq=%x mismatch=%x/%x/%x last_read=%x/%x",
              d.gpio ? "gpio" : "geni", unsigned(d.sampled), d.votes, d.branch, d.dfs, d.src,
              d.pins[0], d.pins[1], d.io[0], d.io[1], d.irq[0], d.irq[1],
              e.fw, e.iface, e.sel, e.clk, e.scl, e.dma, e.gsi, e.irq, e.status, e.mi, e.si, e.tx, e.rx,
@@ -483,5 +538,6 @@ extern "C" void tb710fu_dp_aux_report(char *buf, unsigned size)
              d.failedReg, d.failedDir, d.fault, d.seen, d.first[0], d.first[1], d.first[2], d.first[3],
              d.first[4], d.first[5], d.first[6], d.first[7], d.first[8], d.first[9],
              d.last[7], d.last[8], d.last[9], d.page, unsigned(d.released), unsigned(d.restored),
-             unsigned(switchPending || config.pending || lease.mask));
+             unsigned(switchPending || config.pending || lease.mask), d.pollIrq,
+             d.mismatch, d.expected, d.observed, d.lastRead, d.lastValue);
 }

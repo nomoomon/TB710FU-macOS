@@ -22,6 +22,7 @@ struct State {
     MmioRegion dpu;
     bool active;
     uint32_t fbW, fbH, submittedAt;
+    const char *failure;
 };
 static State gScanout = {};
 
@@ -59,22 +60,28 @@ static void stop() {
     gScanout.fbW = gScanout.fbH = 0u;
 }
 
+static bool unavailable(const char *reason) {
+    gScanout.failure = reason;
+    return false;
+}
+
 static bool available() {
     // Refuse a busy CTL, another owner of DMA2/LM2/PP2, or an existing DP
     // route. Inspect ownership before any write, including TIMING_ENGINE_EN.
-    if (rd(kIntf0) & 1u) return false;
+    if (rd(kIntf0) & 1u) return unavailable("intf0");
     for (uint32_t c = 0; c < 6u; ++c) {
         const uint32_t base = 0x15000u + c * 0x1000u;
         const uint32_t intf = rd(base + kActive);
-        if ((intf & 1u) || (rd(base + kFetch) & (1u << 2))) return false;
+        if (intf & 1u) return unavailable("dp_route");
+        if (rd(base + kFetch) & (1u << 2)) return unavailable("dma2");
         if (base == kCtl2 && (intf || rd(base + kFetch) || rd(base + 0x0e4u) ||
-            rd(base + 0x0e8u) || rd(base + 0x0ecu) || rd(base + 0x0f0u))) return false;
+            rd(base + 0x0e8u) || rd(base + 0x0ecu) || rd(base + 0x0f0u))) return unavailable("ctl2");
         if (intf && (rd(base + 0x008u) || rd(base + 0x048u) || rd(base + 0x078u) ||
-                      rd(base + 0x0a8u) || rd(base + 0x0c0u))) return false;
+                      rd(base + 0x0a8u) || rd(base + 0x0c0u))) return unavailable("lm2");
     }
     for (uint32_t i = 1; i < 4u; ++i) {
         const uint32_t base = kIntf0 + i * 0x1000u;
-        if ((rd(base) & 1u) && (rd(base + kMux) & 0xfu) == 2u) return false;
+        if ((rd(base) & 1u) && (rd(base + kMux) & 0xfu) == 2u) return unavailable("pp2");
     }
     return true;
 }
@@ -82,16 +89,17 @@ static bool available() {
 static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t hSync,
                   uint32_t vActive, uint32_t vBlank, uint32_t vFront, uint32_t vSync,
                   bool hSyncNeg, bool vSyncNeg) {
-    if (!tb710fu_gop_mirror_prepare || !tb710fu_gop_mirror_sink ||
-        hActive < 640u || hActive > 1920u || vActive < 480u || vActive > 1080u ||
+    gScanout.failure = nullptr;
+    if (!tb710fu_gop_mirror_prepare || !tb710fu_gop_mirror_sink) return unavailable("gop");
+    if (hActive < 640u || hActive > 1920u || vActive < 480u || vActive > 1080u ||
         hBlank > 65535u - hActive || vBlank > 65535u - vActive ||
         !hSync || !vSync || hFront >= hBlank || vFront >= vBlank ||
-        hSync > hBlank - hFront || vSync > vBlank - vFront) return false;
+        hSync > hBlank - hFront || vSync > vBlank - vFront) return unavailable("timing");
     stop();
-    if (!gScanout.dpu.va && !mapMmio(gScanout.dpu, kDpuBase, kDpuBytes)) return false;
+    if (!gScanout.dpu.va && !mapMmio(gScanout.dpu, kDpuBase, kDpuBytes)) return unavailable("dpu_map");
     if (!available()) return false;
     const uint32_t iova = tb710fu_gop_mirror_prepare(hActive, vActive);
-    if (!iova) return false;
+    if (!iova) return unavailable("buffer");
 
     // DMA2 has no QSEED. GOP produces a complete linear BGRA frame with
     // black margins in the reserved display domain, never an IOSurface PA.
@@ -168,6 +176,6 @@ static bool start(uint32_t hActive, uint32_t hBlank, uint32_t hFront, uint32_t h
         IOSleep(1);
     }
     stop();
-    return false;
+    return unavailable("first_frame");
 }
 } // namespace DpScanout

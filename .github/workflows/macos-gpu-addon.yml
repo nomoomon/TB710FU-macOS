@@ -45,7 +45,7 @@ jobs:
       - name: Verify board sources and restore pinned inputs
         run: |
           set -euo pipefail
-          echo "aa31fa77f848befb20df1a445f699a94962d8f2dd114fc69ad22c46031fb92b3  .github/board-inputs.json" | shasum -a 256 -c -
+          echo "92cbd32b581a41f829554b39151bf03b1f9e7743b38bf85b8c43933f243991e3  .github/board-inputs.json" | shasum -a 256 -c -
           python3 .github/verify-source.py
 
       - name: Check out pinned NativeMetal GPU driver
@@ -110,7 +110,7 @@ jobs:
           r = json.loads(report.read_text())
           if r['sensor_sha256'] != '27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52' or r['driver_patches'].get('patches/native-metal/0059-tb710fu-dp-mirror-writeback.patch') != '4e19b895a6f6e5e53fcd991fd8888b7873f1e56402bdef4b625ff4735c23b821':
               raise SystemExit('Missing sensor registry or DP mirror writeback')
-          r['board_source_sha256'] = 'c77d4c83ea77129d63d387d0101b6bdbbe2a240256e4c9dc77ee528467dd78e5'
+          r['board_source_sha256'] = '963a3c4e42a3981c89fdee7d653ad124f943bd571530a13d4e287036db25c75d'
           report.write_text(json.dumps(r, indent=2) + chr(10))
           print('## NativeAdrenoMetalV2 (Zero Vulkan / Zero Turnip / Zero m2v)')
           print(f"- driver_rev: `{r['driver_rev']}`")

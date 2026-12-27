@@ -112,6 +112,7 @@ struct LinkTrial {
     unsigned rate, lanes, cr, eq;
     int error;
     uint8_t status[6];
+    const char *phyFailure;
 };
 struct Evidence {
     int stage, error;
@@ -119,7 +120,7 @@ struct Evidence {
     unsigned auxCtrl, auxPhy, phyCfg[4], events, dropped;
     uint8_t caps[16];
     LinkTrial training[3];
-    const char *busResult, *edidResult[2];
+    const char *busResult, *edidResult[2], *videoFailure;
     unsigned edidPos;
     int edidRc;
     bool finished, stopped;
@@ -689,6 +690,7 @@ static bool trainLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse, bool 
     attempt.lanes = lanes;
     if ((!DpPhy::gPhy.auxReady && !initAux(reverse, lanes == 4u, gDp.trial % 10 >= 3)) ||
         !DpPhy::configureLink(linkRateMbps, lanes, reverse)) {
+        attempt.phyFailure = DpPhy::gPhy.auxReady ? DpPhy::gPhy.linkStep : "aux";
         gDp.lastErr = -101;
         return false;
     }
@@ -840,8 +842,10 @@ static bool programTransferUnit(const ModeTiming &m, uint32_t linkKhz, uint32_t 
 static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enableScanout) {
     if (!m.valid || gDp.trainedRateMbps == 0u || gDp.trainedLanes == 0u) return false;
     if (!routeCurrent()) return false;
+    gDp.evidence.videoFailure = nullptr;
     uint32_t mvid = 0, nvid = 0;
     if (!DpPhy::configurePixelClock(m.pclkKhz, gDp.trainedRateMbps, mvid, nvid)) {
+        gDp.evidence.videoFailure = "pixel_clock";
         gDp.lastErr = -120;
         return false;
     }
@@ -864,6 +868,7 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     wr(kLink + kRegSwNvid, nvid);
 
     if (!programTransferUnit(m, lclkKhz, gDp.trainedLanes)) {
+        gDp.evidence.videoFailure = "transfer_unit";
         gDp.lastErr = -122;
         return false;
     }
@@ -899,6 +904,7 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
             wr(kLink + kRegStateCtrl, 0x100u); /* PUSH_IDLE */
             gDp.scanoutActive = false;
             gDp.stage = 4;
+            gDp.evidence.videoFailure = DpScanout::gScanout.failure;
             gDp.lastErr = -121;
             return false;
         }
@@ -931,6 +937,7 @@ static bool configureVideoOutput(const ModeTiming &m, bool enableBist, bool enab
     wr(kLink + kRegStateCtrl, 0x100u);
     gDp.bistActive = gDp.scanoutActive = false;
     gDp.stage = 4;
+    gDp.evidence.videoFailure = "video_ready";
     gDp.lastErr = -123;
     return false;
 }
@@ -1304,8 +1311,10 @@ static void dpWorker(void *, wait_result_t) {
             continue;
         } else if (retryScanout) {
             if ((!trial || trial / 10 == 8) && gDp.stage == 4 && gDp.lastErr == -121 && gDp.scanoutWanted &&
-                !gDp.scanoutActive && !gDp.bistWanted)
+                !gDp.scanoutActive && !gDp.bistWanted) {
                 (void)configureVideoOutput(gDp.mode, false, true);
+                recordTrial();
+            }
         } else if (retrain || gDp.stage < 4) {
             if (gDp.stage || DpPhy::gPhy.rail || gDp.auxClaimed) stopLocked();
             if (!gDp.auxClaimed && beginTrial(trial, hostReady)) runBringupLocked(lanes, hostReady);
@@ -1320,6 +1329,7 @@ static void dpWorker(void *, wait_result_t) {
         } else if (!trial && (gDp.bistWanted != gDp.bistActive ||
                    (!gDp.bistWanted && gDp.scanoutWanted != gDp.scanoutActive))) {
             (void)configureVideoOutput(gDp.mode, gDp.bistWanted, gDp.scanoutWanted);
+            recordTrial();
         }
         IOLockUnlock(gDp.lock);
     }
@@ -1459,7 +1469,7 @@ static int dpEvidenceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_r
         "hw=%x phy=%x ctrl=%x phy_irq=%x pd_cfg1_cfg2_mask=%x/%x/%x/%x "
         "caps=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x "
         "edid=%u mode=%ux%u@%u blocks=%s/%s offset=%u rc=%d "
-        "link=%ux%u bist=%u scanout=%u frames=%u events=%u dropped=%u",
+        "link=%ux%u bist=%u scanout=%u frames=%u events=%u dropped=%u video_fail=%s",
         d.sequence, d.notice, d.orientation, gDp.trial, unsigned(e.finished), unsigned(e.stopped),
         e.stage, e.error, e.busResult ? e.busResult : "untouched", unsigned(gDp.auxClaimed),
         e.hw, e.phy, e.auxCtrl, e.auxPhy, e.phyCfg[0], e.phyCfg[1], e.phyCfg[2], e.phyCfg[3],
@@ -1467,13 +1477,13 @@ static int dpEvidenceSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_r
         e.edid, e.width, e.height, e.hz, e.edidResult[0] ? e.edidResult[0] : "-",
         e.edidResult[1] ? e.edidResult[1] : "-", e.edidPos, e.edidRc,
         e.lanes, e.rate, e.display & 1u, e.display >> 1,
-        e.frames, e.events, e.dropped);
+        e.frames, e.events, e.dropped, e.videoFailure ? e.videoFailure : "-");
     for (const auto &t : e.training) {
         if (!t.rate || unsigned(used) >= sizeof(buf)) continue;
         used += snprintf(buf + used, sizeof(buf) - used,
-            " rate=%ux%u,cr=%u,eq=%u,st=%02x%02x%02x%02x%02x%02x,err=%d",
+            " rate=%ux%u,cr=%u,eq=%u,st=%02x%02x%02x%02x%02x%02x,err=%d,phy_fail=%s",
             t.lanes, t.rate, t.cr, t.eq, t.status[0], t.status[1], t.status[2],
-            t.status[3], t.status[4], t.status[5], t.error);
+            t.status[3], t.status[4], t.status[5], t.error, t.phyFailure ? t.phyFailure : "-");
     }
     IOLockUnlock(gDp.lock);
     return sysctl_handle_string(oid, buf, sizeof(buf), req);

@@ -161,6 +161,7 @@ struct State {
     bool dpOnly4Lane;
     uint32_t linkRateMbps;
     uint32_t lanes;
+    const char *linkStep;
 };
 
 static State gPhy = {};
@@ -187,6 +188,21 @@ static bool pollMask(const MmioRegion &r, uint32_t off, uint32_t mask, uint32_t 
         if (v == UINT32_MAX) return false;
         if ((v & mask) == exp) return true;
         IODelay(delayUs);
+    }
+    return false;
+}
+
+// SM8650 uses qmp_v456_configure_dp_phy: wait for bit 0, then
+// bit 1. They can arrive in different samples. Keep the original
+// 20 ms total budget for each register and reject unreadable values.
+static bool pollReadyPair(uint32_t off) {
+    bool first = false;
+    for (unsigned i = 0; i < 40; ++i) {
+        const uint32_t status = rd(gPhy.qmp, off);
+        if (status == UINT32_MAX) return false;
+        if (status & 1u) first = true;
+        if (first && (status & 2u)) return true;
+        IODelay(500);
     }
     return false;
 }
@@ -346,6 +362,7 @@ static void setSwingPre(uint32_t linkRateMbps, uint32_t vLevel, uint32_t pLevel)
 }
 
 static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
+    gPhy.linkStep = "rate";
     const RegVal *rateTbl = nullptr;
     size_t rateLen = 0;
     uint32_t vcoDiv = 1u;
@@ -388,8 +405,9 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x09u);
     wr(gPhy.qmp, kOffSerdes + kComResetsmCntrl, 0x20u);
 
-    if (!pollMask(gPhy.qmp, kOffSerdes + kComCReadyStatus, 0x01u, 0x01u, 40, 500) ||
-        !pollMask(gPhy.qmp, kOffSerdes + kComCmnStatus, 0x03u, 0x03u, 40, 500)) {
+    const bool pll = pollMask(gPhy.qmp, kOffSerdes + kComCReadyStatus, 0x01u, 0x01u, 40, 500);
+    if (!pll || !pollReadyPair(kOffSerdes + kComCmnStatus)) {
+        gPhy.linkStep = pll ? "common" : "pll";
         printf("TB710FU DP: PHY PLL lock timeout (c_ready=%02x cmn=%02x)\n",
                rd(gPhy.qmp, kOffSerdes + kComCReadyStatus),
                rd(gPhy.qmp, kOffSerdes + kComCmnStatus));
@@ -397,13 +415,15 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     }
 
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x19u);
-    if (!pollMask(gPhy.qmp, kOffDpPhy + kPhyStatus, 0x03u, 0x03u, 40, 500)) {
+    gPhy.linkStep = "dp_ready";
+    if (!pollReadyPair(kOffDpPhy + kPhyStatus)) {
         printf("TB710FU DP: PHY_STATUS ready timeout (status=%02x)\n",
                rd(gPhy.qmp, kOffDpPhy + kPhyStatus));
         return false;
     }
 
     /* Enable DISP_CC DPTX0 link clocks (parent 1 = DP0_PHY_PLL_LINK_CLK, src_sel = 1 << 8) */
+    gPhy.linkStep = "link_clocks";
     if (!updateRcgr(gPhy.dispCc, kDispCcDptx0LinkCmdRcgr, kDispCcDptx0LinkCfgRcgr, (1u << 8) | 1u) ||
         !enableDpGate(kDispCcDptx0LinkCbcr) ||
         !enableDpGate(kDispCcDptx0LinkIntfCbcr)) return false;
@@ -434,6 +454,7 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x18u);
     IODelay(2000);
     wr(gPhy.qmp, kOffDpPhy + kPhyCfg, 0x19u);
+    gPhy.linkStep = "lane_ready";
     if (!pollMask(gPhy.qmp, kOffDpPhy + kPhyStatus, 0x02u, 0x02u, 40, 500)) {
         printf("TB710FU DP: PHY_STATUS post-lane timeout\n");
         return false;
@@ -445,6 +466,7 @@ static bool configureLink(uint32_t linkRateMbps, uint32_t lanes, bool reverse) {
 
     gPhy.linkRateMbps = linkRateMbps;
     gPhy.lanes = lanes;
+    gPhy.linkStep = nullptr;
     gPhy.pllReady = true;
     return true;
 }
