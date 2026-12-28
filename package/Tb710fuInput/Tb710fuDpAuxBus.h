@@ -20,6 +20,9 @@ constexpr unsigned kClk = kCount - 4, kSclTiming = kCount - 3, kSel = kCount - 2
 constexpr uint32_t kFifoIrqs = 0x0fu;
 static Tb710fuDpAux::State state;
 static bool switchPending, switchGpio;
+// 0 automatic timing, 1 longer settle, 2 also consume early RX, 3 also
+// space out transfers. Restore the switch with the same transport policy.
+static unsigned switchPolicy;
 static const char *reason;
 static bool blocked(const char *why) {
     if (!reason) reason = why;
@@ -35,12 +38,21 @@ static struct {
 struct Engine {
     uint32_t fw, iface, sel, clk, scl, dma, gsi, irq, status, mi, si, tx, rx;
 };
+// Raw status words only. In particular, never pop an RX word for diagnostics.
+struct Snapshot {
+    uint32_t status, mi, si, tx, rx;
+    static Snapshot from(const Engine &e) { return {e.status, e.mi, e.si, e.tx, e.rx}; }
+};
 constexpr uint8_t switchRegs[] = {0x38,0x39,0x3a,0x3b,0x13,0x19,0x06,0x03,0x04,0x07};
 static struct {
     Engine before;
     uint32_t votes, branch, dfs, src, pins[2], io[2], irq[2], timing, activeClk, activeScl;
     uint32_t count, fault, failedReg, failedDir, page, seen, first[10], last[10];
     uint32_t mismatch, expected, observed, pollIrq, lastRead, lastValue;
+    Snapshot firstRead, firstBusy, failed, recovery;
+    uint32_t issued, commands, completed, readAt, busyAt, clears, cleared, waits;
+    unsigned policy, earlyReads, gaps;
+    const char *busyWhere, *failureWhere, *recoveryWhy;
     const char *failure;
     bool sampled, gpio, released, restored;
 } diag;
@@ -53,7 +65,11 @@ struct Session {
     Region wrap, branch, pins, se;
     GeniI2c geni;
     unsigned delays;
+    unsigned policy;
+    uint32_t savedRxStatus, savedRxWord;
     uint32_t inheritedIrq;
+    uint32_t tailMask; // valid only between this session's successful command and the next start
+    bool (*routeCurrent)();
     bool gpio, cleanup, lost, undoing;
 
     bool open() {
@@ -131,9 +147,7 @@ struct Session {
         }
         return e;
     }
-    bool idle(bool needTiming) const {
-        if (!clocks()) return false;
-        const Engine e = sample();
+    bool valid(const Engine &e, bool needTiming) const {
         if (((e.fw >> 8) & 0xffu) != GENI_PROTO_I2C || (e.iface & 1u)) return blocked("not_fifo_i2c");
         // Linux geni_se_init() enables all four outputs even for FIFO
         // mode. This is a gate, not pending status. Only accept the two
@@ -142,15 +156,40 @@ struct Session {
             return blocked("dma_or_irq");
         const uint32_t gate = config.pending ? config.expected[kIrq] : inheritedIrq;
         if (e.irq != gate) return mismatch(kIrq, gate, e.irq, "irq_changed");
-        if ((e.status & 0x1001u) || e.si || e.mi ||
-            GENI_TX_FIFO_WORDS(e.tx) || GENI_RX_FIFO_WORDS(e.rx)) return blocked("busy");
         if (e.clk == UINT32_MAX || e.scl == UINT32_MAX || e.sel == UINT32_MAX)
             return blocked("unreadable");
         if (needTiming && (!(e.clk & 1u) || !e.scl)) return blocked("timing");
         return true;
     }
-    bool ready(bool needTiming = true) const {
-        if (!idle(needTiming)) return false;
+    static bool occupied(const Engine &e) {
+        return (e.status & 0x1001u) || e.si || GENI_TX_FIFO_WORDS(e.tx) || GENI_RX_FIFO_WORDS(e.rx);
+    }
+    void noteBusy(const Engine &e, const char *where) const {
+        if (diag.busyWhere) return;
+        diag.busyWhere = where;
+        diag.busyAt = diag.count;
+        diag.firstBusy = Snapshot::from(e);
+    }
+    bool fail(const Engine &e, const char *where, const char *why, bool releasing = false) const {
+        if (!diag.failureWhere) {
+            diag.failureWhere = where;
+            diag.failed = Snapshot::from(e);
+        }
+        if (cleanup || undoing || releasing) {
+            diag.recoveryWhy = why;
+            diag.recovery = Snapshot::from(e);
+        }
+        return blocked(why);
+    }
+    bool idle(bool needTiming) const {
+        if (!clocks()) return false;
+        const Engine e = sample();
+        if (!valid(e, needTiming)) return false;
+        if (!occupied(e) && !e.mi) return true;
+        noteBusy(e, "entry");
+        return fail(e, "entry", "busy");
+    }
+    bool pinsReady() const {
         for (unsigned i = 0; i < 2; ++i) {
             const uint32_t cfg = pin(i, 0), io = pin(i, 1);
             if (((cfg >> TB710FU_TLMM_MUX_SHIFT) & TB710FU_TLMM_MUX_MASK) != 1u ||
@@ -158,6 +197,9 @@ struct Session {
                 io == UINT32_MAX || !(io & 1u)) return blocked("pins");
         }
         return true;
+    }
+    bool ready(bool needTiming = true) const {
+        return idle(needTiming) && pinsReady();
     }
     bool takePins(bool (*current)()) {
         if (!ready(false)) return false;
@@ -287,12 +329,54 @@ struct Session {
         }
         return true;
     }
+    // A level interrupt can latch again while the final byte is being popped.
+    // Only the immediately preceding successful FIFO operation owns this tail.
+    // A new Session (including a later detach) never inherits that permission.
+    bool settle(bool releasing) {
+        const char *where = releasing ? "release" : cleanup ? "restore" : undoing ? "undo" : "next";
+        const uint32_t eligible = tailMask;
+        tailMask = 0; // A failed ownership check also ends this permission.
+        uint32_t acknowledged = 0;
+        for (unsigned pass = 0; ; ++pass) {
+            if (!clocks()) return false;
+            const Engine e = sample();
+            if (!valid(e, !releasing)) return fail(e, where, "engine", releasing);
+            if (!occupied(e) && !e.mi) {
+                if (!pinsReady()) return fail(e, where, "pins", releasing);
+                if (!unchanged()) return fail(e, where, "config_changed", releasing);
+                return true;
+            }
+            noteBusy(e, where);
+            if (!eligible || !config.pending || (e.irq & GENI_SE_M_IRQ_EN) || (e.mi & ~eligible) ||
+                pass >= (policy ? 100u : 10u) || delays >= 2400u)
+                return fail(e, where, "busy", releasing);
+            if (!occupied(e) && !(e.mi & acknowledged)) {
+                // Recheck ownership and the entire status after the config
+                // reads. Never clear a combined error or another user's IRQ.
+                if (!pinsReady()) return fail(e, where, "pins", releasing);
+                if (!unchanged()) return fail(e, where, "config_changed", releasing);
+                if (!clocks()) return fail(e, where, "clock", releasing);
+                const Engine now = sample();
+                if (!valid(now, !releasing)) return fail(now, where, "engine", releasing);
+                if (!occupied(now) && now.mi == e.mi) {
+                    wr32(se, GENI_M_IRQ_CLEAR, now.mi);
+                    acknowledged |= now.mi;
+                    diag.cleared |= now.mi;
+                    ++diag.clears;
+                    continue; // read back, including reasserted/uncleared bits
+                }
+            }
+            IODelay(20);
+            ++delays;
+            ++diag.waits;
+        }
+    }
     bool release() {
         if (lease.mask && !releasePins()) return false;
         if (!config.pending) return true;
         // A timed-out command can outlive the software state machine. Never
         // overwrite a busy engine or another owner's replacement config.
-        if (!ready(false) || !unchanged()) return false;
+        if (!settle(true)) return false;
         for (unsigned i = 0; i < kCount; ++i) {
             if (config.expected[i] == config.before[i]) continue;
             // Do not re-enable the master interrupt until every saved
@@ -308,13 +392,24 @@ struct Session {
         return !config.pending;
     }
     static uint32_t get(void *ctx, uint32_t reg) {
-        return rd32(static_cast<Session *>(ctx)->se, reg);
+        auto &s = *static_cast<Session *>(ctx);
+        // Feed the one captured FIFO word to the normal completion handler
+        // exactly once. Engine ownership checks always use live MMIO.
+        if (s.savedRxStatus) {
+            if (reg == GENI_RX_FIFO_STATUS) return s.savedRxStatus;
+            if (reg == GENI_RX_FIFO) {
+                s.savedRxStatus = 0;
+                return s.savedRxWord;
+            }
+        }
+        return rd32(s.se, reg);
     }
     static void put(void *ctx, uint32_t reg, uint32_t value) {
         // Poll only. Do not enable the SE interrupt, reconfigure DMA or
         // clear arbitrary pending events during geni_i2c_prepare().
         if (reg == GENI_SE_IRQ_EN || reg == GENI_DMA_MODE ||
             (reg == GENI_M_IRQ_CLEAR && value == UINT32_MAX)) return;
+        if (reg == GENI_M_CMD0 && !static_cast<Session *>(ctx)->cleanup) ++diag.commands;
         for (unsigned i = 0; i < kCount; ++i)
             if (reg == kConfig[i]) config.expected[i] = value;
         wr32(static_cast<Session *>(ctx)->se, reg, value);
@@ -371,22 +466,94 @@ struct Session {
         const GeniIo io{get, put, this};
         return geni_i2c_prepare(&geni, &io, 0x0e, nullptr) == 0 || blocked("geni_prepare");
     }
+    int pollNative() {
+        // The shared GENI poller acknowledges before servicing the FIFO.
+        // For a single-byte SE3 read, service it first and then W1C the
+        // observed completion bits. Write DONE must still be acknowledged
+        // before geni_i2c_event issues a repeated START.
+        const uint32_t status = get(this, GENI_M_IRQ_STATUS);
+        if (!status) return GeniPending;
+        const uint32_t rx = GENI_M_RX_LAST | GENI_M_RX_WATERMARK;
+        const bool reading = geni.phase == GeniReadDone;
+        uint32_t mask = GENI_M_ERRORS | GENI_M_CMD_DONE;
+        if (reading) mask |= rx;
+        if (geni.phase == GeniTxWait || geni.phase == GeniWriteDone) mask |= GENI_M_TX_WATERMARK;
+        if (geni.phase == GeniCancelling) mask |= GENI_M_CMD_CANCEL;
+        if (geni.phase == GeniAborting) mask |= GENI_M_CMD_ABORT;
+        const uint32_t owned = status & mask;
+        if (!owned) return GeniPending;
+        if (reading && !(owned & (GENI_M_ERRORS | GENI_M_CMD_DONE))) {
+            // Some engines assert RX_LAST before DONE. An explicit trial
+            // may take our one byte now, but still requires DONE and checks
+            // errors before returning it to the caller. Never drain extras.
+            if (policy >= 2 && !savedRxStatus && !(status & ~rx) && clocks()) {
+                const Engine e = sample();
+                if (valid(e, true) && config.pending && !(e.irq & GENI_SE_M_IRQ_EN) &&
+                    !(e.status & 0x1000u) && !e.si && !GENI_TX_FIFO_WORDS(e.tx) &&
+                    e.mi == status && GENI_RX_FIFO_WORDS(e.rx) == 1 && unchanged()) {
+                    savedRxStatus = e.rx;
+                    savedRxWord = rd32(se, GENI_RX_FIFO);
+                    put(this, GENI_M_IRQ_CLEAR, owned);
+                    ++diag.earlyReads;
+                }
+            }
+            return GeniPending;
+        }
+        if ((reading && !(owned & GENI_M_ERRORS)) || owned == GENI_M_TX_WATERMARK) {
+            const int result = geni_i2c_event(&geni, owned);
+            put(this, GENI_M_IRQ_CLEAR, owned);
+            return result;
+        }
+        if ((owned & GENI_M_ERRORS) && !diag.failureWhere) {
+            diag.failureWhere = reading ? "rx_irq" : "tx_irq";
+            diag.failed = Snapshot::from(sample());
+            diag.failed.mi = status;
+        }
+        put(this, GENI_M_IRQ_CLEAR, owned);
+        return geni_i2c_event(&geni, owned);
+    }
     bool nativeTransfer(uint8_t reg, uint8_t &value, bool write) {
         if (delays >= 2400u) return blocked("budget");
-        if (!ready() || !unchanged()) return false;
+        const unsigned before = delays;
+        if (policy == 3 && tailMask) {
+            if (delays + 5 >= 2400u) return blocked("budget");
+            IODelay(100);
+            delays += 5;
+            ++diag.gaps;
+        }
+        if (!settle(false)) return false;
+        if (delays >= 2400u) return blocked("budget");
+        // An unplug during the bounded wait invalidates a switch request.
+        // Undo still has to reach the page and pads we already changed.
+        if (delays != before && !undoing && routeCurrent && !routeCurrent())
+            return blocked("route_changed");
+        savedRxStatus = 0;
         if (write ? geni_i2c_start_write(&geni, reg, value)
                   : geni_i2c_start_read(&geni, reg)) return false;
+        if (!cleanup) ++diag.issued;
         // At most 3 ms per command phase including repeated start, then
         // bounded cancel and abort. No bus clear, GPIO fallback or retry.
         int result = GeniPending;
         for (unsigned phase = 0; phase < 3 && result == GeniPending; ++phase) {
             for (unsigned i = 0; i < 150 && result == GeniPending; ++i) {
-                result = geni_i2c_poll(&geni);
+                result = pollNative();
                 if (result == GeniPending) { IODelay(20); ++delays; }
             }
             if (result == GeniPending) result = geni_i2c_timeout(&geni);
         }
-        if (result != GeniDone) return blocked(geni.error == GeniErrTimeout ? "i2c_timeout" : "i2c_error");
+        if (result != GeniDone) {
+            const char *why = geni.error == GeniErrTimeout ? "i2c_timeout" : "i2c_error";
+            if (!clocks()) return false;
+            return fail(sample(), write ? "write" : "read", why);
+        }
+        tailMask = GENI_M_CMD_DONE | (write ? 0u : GENI_M_RX_LAST | GENI_M_RX_WATERMARK);
+        if (!cleanup) {
+            ++diag.completed;
+            if (!write && !diag.readAt && clocks()) {
+                diag.readAt = diag.count;
+                diag.firstRead = Snapshot::from(sample());
+            }
+        }
         if (!write) value = geni.data;
         return true;
     }
@@ -459,16 +626,20 @@ extern "C" const char *tb710fu_dp_aux_status(void)
 
 // level 1 surveys the engine, 2 checks the switch identity and restores
 // its page, 3 acquires the route. Only a live, serialized DP worker calls.
-extern "C" int tb710fu_dp_aux_run(uint32_t reverse, bool (*current)(), unsigned level, bool gpio)
+extern "C" int tb710fu_dp_aux_run_policy(uint32_t reverse, bool (*current)(), unsigned level,
+                                         bool gpio, unsigned policy)
 {
     using namespace Tb710fuDpAuxBus;
     if (switchPending || config.pending || lease.mask) return -1;
     reason = nullptr;
     diag = {};
     diag.gpio = gpio;
+    if (policy > 3 || (policy && (gpio || level < 2))) { reason = "policy"; return 0; }
+    diag.policy = policy;
     if (reverse > 1 || !current || !current()) { reason = "route_changed"; return 0; }
     Session s{};
     s.gpio = gpio;
+    s.policy = policy;
     if (!s.open() || !current()) {
         if (!reason) reason = "route_changed";
         return 0;
@@ -487,16 +658,27 @@ extern "C" int tb710fu_dp_aux_run(uint32_t reverse, bool (*current)(), unsigned 
             if (!Tb710fuDpAux::leave(state, b, true)) rc = -1;
             else if (found) { reason = "identified"; identified = true; }
         } else {
+            s.routeCurrent = current;
             rc = Tb710fuDpAux::claim(state, s.bus(), reverse != 0, current);
         }
     }
     switchPending = rc != 0;
     switchGpio = gpio;
+    switchPolicy = policy;
     if (!reason) reason = rc == 1 ? "routed" : (current() ? "switch_declined" : "route_changed");
     if (rc != 1 && !identified && !diag.failure) diag.failure = reason;
     diag.released = s.release();
-    if (!diag.released || rc < 0) { reason = "restore_pending"; return -1; }
+    if (!diag.released || rc < 0) {
+        if (!diag.failure) diag.failure = diag.recoveryWhy ? diag.recoveryWhy : "release";
+        reason = "restore_pending";
+        return -1;
+    }
     return identified ? 2 : rc;
+}
+
+extern "C" int tb710fu_dp_aux_run(uint32_t reverse, bool (*current)(), unsigned level, bool gpio)
+{
+    return tb710fu_dp_aux_run_policy(reverse, current, level, gpio, 0);
 }
 
 extern "C" int tb710fu_dp_aux_claim(uint32_t reverse, bool (*current)())
@@ -511,6 +693,7 @@ extern "C" bool tb710fu_dp_aux_restore(void)
     Session s{};
     s.cleanup = true;
     s.gpio = switchGpio;
+    s.policy = switchPolicy;
     reason = nullptr;
     if (!s.open() || !s.release()) { reason = "restore_pending"; return false; }
     if (switchPending && s.prepare()) switchPending = !Tb710fuDpAux::restore(state, s.bus());
@@ -530,7 +713,11 @@ extern "C" void tb710fu_dp_aux_report(char *buf, unsigned size)
              "fw=%x if=%x sel=%x clk=%x scl=%x dma=%x gsi=%x irq=%x status=%x mi=%x si=%x fifo=%x/%x "
              "configured=%u used=%x/%x transfers=%u error=%s at=%x write=%u fault=%x "
              "seen=%x id=%02x%02x%02x%02x fn=%x usb=%x dpdm=%x en_sel_mg=%02x/%02x/%02x->%02x/%02x/%02x "
-             "page=%x released=%u restored=%u pending=%u poll_irq=%x mismatch=%x/%x/%x last_read=%x/%x",
+             "page=%x released=%u restored=%u pending=%u poll_irq=%x mismatch=%x/%x/%x last_read=%x/%x "
+             "issued=%u commands=%u completed=%u tail_clear=%x/%u waits=%u "
+             "read_at=%u post_read=%x/%x/%x/%x/%x busy_at=%u/%s first_busy=%x/%x/%x/%x/%x "
+             "fail_at=%s fail_state=%x/%x/%x/%x/%x recovery=%s recovery_state=%x/%x/%x/%x/%x "
+             "policy=%u early_rx=%u gaps=%u",
              d.gpio ? "gpio" : "geni", unsigned(d.sampled), d.votes, d.branch, d.dfs, d.src,
              d.pins[0], d.pins[1], d.io[0], d.io[1], d.irq[0], d.irq[1],
              e.fw, e.iface, e.sel, e.clk, e.scl, e.dma, e.gsi, e.irq, e.status, e.mi, e.si, e.tx, e.rx,
@@ -539,5 +726,14 @@ extern "C" void tb710fu_dp_aux_report(char *buf, unsigned size)
              d.first[4], d.first[5], d.first[6], d.first[7], d.first[8], d.first[9],
              d.last[7], d.last[8], d.last[9], d.page, unsigned(d.released), unsigned(d.restored),
              unsigned(switchPending || config.pending || lease.mask), d.pollIrq,
-             d.mismatch, d.expected, d.observed, d.lastRead, d.lastValue);
+             d.mismatch, d.expected, d.observed, d.lastRead, d.lastValue,
+             d.issued, d.commands, d.completed, d.cleared, d.clears, d.waits, d.readAt,
+             d.firstRead.status, d.firstRead.mi, d.firstRead.si, d.firstRead.tx, d.firstRead.rx,
+             d.busyAt, d.busyWhere ? d.busyWhere : "-",
+             d.firstBusy.status, d.firstBusy.mi, d.firstBusy.si, d.firstBusy.tx, d.firstBusy.rx,
+             d.failureWhere ? d.failureWhere : "-",
+             d.failed.status, d.failed.mi, d.failed.si, d.failed.tx, d.failed.rx,
+             d.recoveryWhy ? d.recoveryWhy : "-",
+             d.recovery.status, d.recovery.mi, d.recovery.si, d.recovery.tx, d.recovery.rx,
+             d.policy, d.earlyReads, d.gaps);
 }

@@ -18,7 +18,7 @@ HARNESS = r"""
 @DIAG@
 static struct {
     int stage, lastErr;
-    unsigned trial;
+    unsigned trial, busSequence;
     uint32_t hwVersion, altNotifyCount, orientation;
     AuxDiscovery discovery;
     struct { const char *busResult; } evidence;
@@ -250,13 +250,14 @@ int main() {
     def test_initial_read_preserves_last_error(self):
         dp = DP.read_text(encoding="utf-8")
         read = dp[dp.index("static int auxDpcdRead("):dp.index("static int auxDpcdWrite(")]
+        read += dp[dp.index("static int readCaps("):dp.index("static void recordTrial(")]
         start = dp.index("gDp.stage = 1;", dp.index("static void runBringupLocked("))
         discover = dp[start:dp.index("uint8_t extension[", start)]
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "dp_aux.cpp"
             exe = Path(tmp) / ("dp_aux.exe" if os.name == "nt" else "dp_aux")
             delay = dp[dp.index("static unsigned trainingDelayUs("):dp.index("static bool trainLink(")]
-            diag = dp[dp.index("struct AuxDiscovery {"):dp.index("// One trial per hotplug")]
+            diag = dp[dp.index("struct TrialOptions {"):dp.index("// One trial per hotplug")]
             src.write_text(HARNESS.replace("@DIAG@", diag).replace("@READ@", read)
                            .replace("@DISCOVER@", discover).replace("@DELAY@", delay),
                            encoding="utf-8")

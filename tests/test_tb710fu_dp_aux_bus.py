@@ -25,8 +25,30 @@ static unsigned writes, commands, delayed, faults, cancel, aborts;
 static bool active = true;
 static bool refuseMask, refuseUnmask, wrongOrientation;
 static unsigned masks, unmasks, waitPolls;
+// R20 recorded the initial handoff and page zero. The post-read state
+// wasn't sampled, so inject each possible blocker independently.
+struct Tail {
+    uint32_t status, master, secondary, tx, rx;
+};
+static Tail afterRead, afterWrite;
+static unsigned injectRead, readCount, tailTicks, releaseTicks, tailAcks;
+static unsigned injectWrite, writeCount;
+static bool replaceConfig, earlyRx, holdDone, badDone, extraWord;
+static unsigned pops;
+static bool lateEveryRead, requirePop, stuck, pendingRead, tailLive;
+static void setTail(Tail t) {
+    se[TB710FU_GENI_STATUS/4] = t.status;
+    se[GENI_M_IRQ_STATUS/4] = t.master;
+    se[TB710FU_GENI_S_IRQ_STATUS/4] = t.secondary;
+    se[GENI_TX_FIFO_STATUS/4] = t.tx;
+    se[GENI_RX_FIFO_STATUS/4] = t.rx;
+    tailLive = t.master != 0;
+}
 static bool current() { return active; }
-static void IODelay(unsigned us) { delayed += us; }
+static void IODelay(unsigned us) {
+    delayed += us;
+    if (tailTicks && --tailTicks == 0) setTail({});
+}
 static uint32_t tb710fu_qup1_vote_update(uint32_t mask, uint32_t v) {
     assert(!mask && !v);
     return votes;
@@ -43,7 +65,13 @@ static uint32_t rd32(const Region &r, uint32_t reg) {
     if (r.regs == se) {
         assert((votes & 0x23c0000) == 0x23c0000 && !(branch[0x284/4] >> 31) && !wrap[0x154/4]);
         if (reg == GENI_M_IRQ_STATUS && waitPolls) { --waitPolls; return 0; }
-        if (reg == GENI_RX_FIFO) se[GENI_RX_FIFO_STATUS/4] = 0;
+        if (reg == GENI_M_IRQ_STATUS && earlyRx && pendingRead) {
+            // RX_LAST precedes DONE by one poll. It must remain pending
+            // until the byte is consumed; do not clear it as a stray IRQ.
+            earlyRx = false;
+            return GENI_M_RX_LAST;
+        }
+        if (reg == GENI_RX_FIFO) { ++pops; se[GENI_RX_FIFO_STATUS/4] = 0; }
     }
     return r.regs[reg/4];
 }
@@ -120,8 +148,32 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
         se[reg/4] = value;
         break;
     case GENI_M_IRQ_CLEAR:
-        assert(value == irq && value != UINT32_MAX);
-        irq = 0; break;
+        assert(value && (value & irq) == value && value != UINT32_MAX);
+        if (requirePop && pendingRead && (value & (GENI_M_RX_WATERMARK|GENI_M_RX_LAST)))
+            assert(!se[GENI_RX_FIFO_STATUS/4]);
+        if (tailLive) {
+            assert(!se[TB710FU_GENI_STATUS/4] && !se[TB710FU_GENI_S_IRQ_STATUS/4]);
+            assert(!se[GENI_TX_FIFO_STATUS/4] && !se[GENI_RX_FIFO_STATUS/4]);
+            ++tailAcks;
+            if (stuck) break;
+            tailLive = false;
+        }
+        irq &= ~value;
+        if (holdDone && pendingRead && (value & GENI_M_RX_LAST))
+            irq |= GENI_M_CMD_DONE | (badDone ? GENI_M_CMD_FAILURE : 0u);
+        if (pendingRead && (value & GENI_M_CMD_DONE)) {
+            if (requirePop) assert(!se[GENI_RX_FIFO_STATUS/4]);
+            pendingRead = false;
+            ++readCount;
+            if (lateEveryRead || injectRead == readCount) {
+                setTail(afterRead);
+                tailTicks = releaseTicks;
+                if (replaceConfig) se[GENI_TX_PACK0/4] = 42;
+            }
+        } else if ((value & GENI_M_CMD_DONE) && se[GENI_TX_LEN/4] == 2) {
+            if (++writeCount == injectWrite) setTail(afterWrite);
+        }
+        break;
     case GENI_M_CMD0:
         assert(!(se[GENI_SE_IRQ_EN/4] & GENI_SE_M_IRQ_EN));
         if (se[GENI_SE_IRQ_EN/4] == 0xbu) assert(se[GENI_SCL_COUNTERS/4] == 0xa0301a);
@@ -134,8 +186,10 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
             // Model wire time in 20 us poll ticks, rounded up per phase.
             if (se[GENI_SE_IRQ_EN/4] == 0xb) waitPolls = 9;
             se[GENI_RX_FIFO/4] = chip[indexReg];
-            se[GENI_RX_FIFO_STATUS/4] = 1;
-            irq = GENI_M_CMD_DONE;
+            se[GENI_RX_FIFO_STATUS/4] = extraWord ? 2 : 1;
+            pendingRead = true;
+            irq = GENI_M_CMD_DONE | (requirePop ? GENI_M_RX_LAST | GENI_M_RX_WATERMARK : 0);
+            if (holdDone) irq = GENI_M_RX_LAST;
         } else {
             assert((value >> 27) == GENI_OP_WRITE);
             irq = GENI_M_TX_WATERMARK;
@@ -148,7 +202,8 @@ static void wr32(const Region &r, uint32_t reg, uint32_t value) {
             chip[indexReg] = uint8_t(value >> 8);
             updateSwitch();
         }
-        irq = GENI_M_CMD_DONE;
+        // DONE may arrive before the W1C for the serviced watermark.
+        irq |= GENI_M_CMD_DONE;
         break;
     case GENI_M_CMD_CTRL:
         if (value == GENI_CMD_CTRL_CANCEL) ++cancel;
@@ -392,12 +447,245 @@ int main() {
 """
 
 
+# Actual masked R20 report at seq=1: transfers=3 error=busy at=0 write=1
+# fault=0 seen=0 page=0 released=0 restored=0 pending=1 poll_irq=b.
+# Counts include the failed page select and rollback check. There was no
+# second GENI transfer. No WCD ID, pad or switch value was measured.
+R20 = r"""
+static void handoff(Tail tail) {
+    r19Bus();
+    votes = 0x573c43ff;
+    se[GENI_TX_PACK0/4] = 0x987;
+    chip[0] = 0;
+    chip[0x3a] = 1; chip[0x3b] = 3; chip[0x13] = 1; chip[0x19] = 5;
+    chip[6] = 9; chip[4] = 0x14; chip[3] = 0x98;
+    injectRead = 1;
+    injectWrite = writeCount = 0;
+    commands = readCount = tailAcks = 0;
+    afterRead = tail;
+    requirePop = true;
+}
+static void restored() {
+    assert(!chip[0] && chip[3] == 0x98 && chip[4] == 0x14 && chip[7] == 0);
+    assert(!chip[0x25] && !chip[0x29] && !chip[0x81] && !chip[0x80]);
+    assert(se[GENI_CLK_CFG/4] == 0x71 && !se[GENI_SCL_COUNTERS/4]);
+    assert(se[GENI_SE_IRQ_EN/4] == 15 && masks == unmasks);
+    assert(!Tb710fuDpAuxBus::config.pending && !Tb710fuDpAuxBus::switchPending);
+}
+static void replay(Tail tail, bool canFinish) {
+    handoff(tail);
+    const int result = tb710fu_dp_aux_claim(0,current);
+    char report[1536], fields[120];
+    tb710fu_dp_aux_report(report,sizeof(report));
+    assert(strstr(report,"votes=573c43ff branch=4000 dfs=21 src=1 gpio=2007/2007 io=1/1 pinirq=702/702"));
+    assert(strstr(report,"fw=304 if=0 sel=0 clk=71 scl=0 dma=0 gsi=0 irq=f status=0 mi=0 si=0 fifo=0/0"));
+    assert(strstr(report,"configured=1 used=71/a0301a") && strstr(report,"poll_irq=b mismatch=0/0/0"));
+    snprintf(fields,sizeof(fields),"%x/%x/%x/%x/%x",tail.status,tail.master,tail.secondary,tail.tx,tail.rx);
+    auto check = [&](const char *key) {
+        const char *at = strstr(report,key);
+        assert(at && !strncmp(at+strlen(key),fields,strlen(fields)));
+    };
+    check("read_at=1 post_read=");
+    check("busy_at=2/next first_busy=");
+    if (canFinish) {
+        assert(result == 1 && tailAcks == 1 && chip[7] == 0x48);
+        // The switch route is held until detach, but SE3 has already been returned.
+        assert(strstr(report,"seen=3ff") && strstr(report,"released=1 restored=0 pending=1"));
+        assert(strstr(report,"fail_at=-") && !Tb710fuDpAuxBus::config.pending);
+        assert(Tb710fuDpAuxBus::diag.cleared == tail.master);
+    } else {
+        assert(result == -1 && !tailAcks && commands == 2 && !chip[0]);
+        assert(!strcmp(tb710fu_dp_aux_status(),"restore_pending"));
+        assert(strstr(report,"transfers=3 error=busy at=0 write=1 fault=0 seen=0"));
+        assert(strstr(report,"page=0 released=0 restored=0 pending=1"));
+        assert(strstr(report,"issued=1 commands=2 completed=1"));
+        check("fail_at=next fail_state=");
+        check("recovery=busy recovery_state=");
+        const unsigned prior = writes;
+        assert(!tb710fu_dp_aux_restore() && writes == prior);
+        // Even a later eligible-looking bit belongs to no completed
+        // transfer in this new Session. Never adopt it on detach.
+        setTail({0,GENI_M_RX_LAST,0,0,0});
+        assert(!tb710fu_dp_aux_restore() && writes == prior);
+        tb710fu_dp_aux_report(report,sizeof(report));
+        check("fail_at=next fail_state=");
+        assert(strstr(report,"recovery_state=0/8000000/0/0/0"));
+        setTail({});
+    }
+    assert(tb710fu_dp_aux_restore());
+    restored();
+}
+int main() {
+    replay({0,GENI_M_RX_LAST,0,0,0},true);
+    replay({0,GENI_M_RX_WATERMARK,0,0,0},true);
+    replay({1,0,0,0,0},false);
+    replay({0x1000,0,0,0,0},false);
+    replay({0,0,1,0,0},false);
+    replay({0,0,0,1,0},false);
+    replay({0,0,0,0,1},false);
+    replay({0,GENI_M_CMD_DONE,0,0,0},true);
+    replay({0,GENI_M_RX_LAST|GENI_M_CMD_DONE|GENI_M_RX_WATERMARK,0,0,0},true);
+    replay({0,GENI_M_RX_LAST|GENI_M_CMD_FAILURE,0,0,0},false);
+    replay({1,GENI_M_CMD_DONE,0,0,0},false);
+    replay({0,GENI_M_RX_LAST,0,0,1},false);
+    replay({0,GENI_M_RX_LAST,1,0,0},false);
+    handoff({1,0,0,0,0});
+    // An active command that actually winds down must not wedge the link.
+    // Start the countdown at the completion of the first page read.
+    releaseTicks=3;
+    assert(tb710fu_dp_aux_claim(0,current) == 1 && !tailAcks);
+    assert(Tb710fuDpAuxBus::diag.waits==3);
+    releaseTicks=0;
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    handoff({1,0,0,0,0});
+    releaseTicks=2;
+    auto unplugged = []() -> bool { return !readCount || tailTicks; };
+    assert(!tb710fu_dp_aux_claim(0,unplugged));
+    assert(!strcmp(tb710fu_dp_aux_status(),"route_changed") && !writeCount);
+    releaseTicks=0;
+    restored();
+    handoff({0,GENI_M_RX_LAST,0,0,0});
+    stuck=true;
+    assert(tb710fu_dp_aux_claim(0,current)==-1 && commands==2);
+    assert(tailAcks==1 && Tb710fuDpAuxBus::diag.waits<=10);
+    stuck=false;setTail({});
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    handoff({});
+    earlyRx=true;
+    assert(tb710fu_dp_aux_claim(0,current)==1 && !earlyRx && !tailAcks);
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    // Trials can widen the settle window or consume the single RX
+    // word before DONE without losing it or popping twice. Undo must
+    // retain the same policy for the lifetime of the lease.
+    handoff({1,0,0,0,0});
+    releaseTicks=25;
+    assert(tb710fu_dp_aux_run_policy(0,current,3,false,1)==1);
+    assert(Tb710fuDpAuxBus::diag.waits==25);
+    releaseTicks=0;
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    for (unsigned policy=2;policy<=3;++policy) {
+        handoff({});
+        holdDone=true;pops=0;
+        assert(tb710fu_dp_aux_run_policy(1,current,3,false,policy)==1);
+        assert(chip[7]==0x84 && pops==readCount && pops>40);
+        const auto first=pops;
+        assert(tb710fu_dp_aux_restore() && pops>first && pops==readCount);
+        assert(Tb710fuDpAuxBus::diag.earlyReads==pops);
+        assert((Tb710fuDpAuxBus::diag.gaps>0)==(policy==3));
+        holdDone=false;
+        restored();
+    }
+    handoff({});
+    // An early byte is provisional. A later error must still fail the
+    // transaction, and two FIFO words must not be drained as one byte.
+    holdDone=badDone=true;pops=0;
+    assert(!tb710fu_dp_aux_run_policy(0,current,2,false,2));
+    assert(pops==1 && commands==2 && !writeCount);
+    assert(Tb710fuDpAuxBus::diag.completed==0 && (Tb710fuDpAuxBus::diag.fault & GENI_M_CMD_FAILURE));
+    badDone=false;
+    restored();
+    handoff({});
+    extraWord=true;pops=0;
+    assert(tb710fu_dp_aux_run_policy(0,current,2,false,2)==-1);
+    assert(!pops && commands==2 && !writeCount && !Tb710fuDpAuxBus::diag.earlyReads);
+    assert(se[GENI_RX_FIFO_STATUS/4]==2 && se[GENI_M_IRQ_STATUS/4]==GENI_M_RX_LAST);
+    holdDone=extraWord=pendingRead=false;
+    setTail({});
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    handoff({});
+    assert(!tb710fu_dp_aux_run_policy(1,current,3,true,2) && !commands);
+    assert(!tb710fu_dp_aux_run_policy(0,current,3,false,4) && !commands);
+    restored();
+    handoff({});
+    faults=1;
+    assert(!tb710fu_dp_aux_claim(0,current) && commands==1);
+    assert(Tb710fuDpAuxBus::diag.fault==GENI_M_CMD_FAILURE);
+    assert(Tb710fuDpAuxBus::diag.failed.mi==GENI_M_CMD_FAILURE);
+    assert(!strcmp(Tb710fuDpAuxBus::diag.failureWhere,"tx_irq"));
+    faults=0;
+    restored();
+    // Stop after each individual read, including the final verification
+    // of the programmed route and every step of detach. Keep the original
+    // page and partial pad changes until the bus really becomes idle.
+    handoff({});
+    assert(tb710fu_dp_aux_claim(0,current)==1);
+    const unsigned claimReads=readCount, claimWrites=writeCount;
+    assert(tb710fu_dp_aux_restore());
+    const unsigned allReads=readCount, allWrites=writeCount;
+    assert(allReads>claimReads && claimReads>40);
+    for (unsigned n=1; n<=allReads; ++n) {
+        handoff({0,0,1,0,0});
+        injectRead=n;
+        const int rc=tb710fu_dp_aux_claim(0,current);
+        if (n<=claimReads) assert(rc==-1);
+        else assert(rc==1 && !tb710fu_dp_aux_restore());
+        const unsigned prior=writes;
+        assert(readCount==n && !tb710fu_dp_aux_restore() && writes==prior);
+        setTail({});
+        if (!tb710fu_dp_aux_restore()) {
+            char report[1536];
+            tb710fu_dp_aux_report(report,sizeof(report));
+            fprintf(stderr,"failed restore at read %u/%u: %s\n",n,allReads,report);
+            assert(false);
+        }
+        restored();
+    }
+    // Repeat the interruption sweep immediately after a completed write.
+    // A page, pad or route register can already have changed at this point.
+    assert(allWrites > claimWrites && claimWrites > 5);
+    for (unsigned n=1; n<=allWrites; ++n) {
+        handoff({});
+        injectWrite=n;
+        afterWrite={0,GENI_M_RX_LAST,0,0,0}; // never owned by a write
+        const int rc=tb710fu_dp_aux_claim(1,current);
+        if (n<=claimWrites) assert(rc==-1);
+        else assert(rc==1 && !tb710fu_dp_aux_restore());
+        const unsigned prior=writes;
+        assert(!tailAcks && writeCount==n && !tb710fu_dp_aux_restore() && writes==prior);
+        setTail({});
+        assert(tb710fu_dp_aux_restore());
+        restored();
+    }
+    handoff({});
+    injectWrite=1; afterWrite={0,GENI_M_CMD_DONE,0,0,0};
+    assert(tb710fu_dp_aux_claim(0,current)==1 && tailAcks==1);
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    handoff({0,GENI_M_RX_LAST,0,0,0});
+    replaceConfig=true;
+    assert(tb710fu_dp_aux_claim(1,current)==-1 && !tailAcks && commands==2);
+    assert(Tb710fuDpAuxBus::diag.mismatch==GENI_TX_PACK0);
+    assert(Tb710fuDpAuxBus::diag.failed.mi==GENI_M_RX_LAST);
+    assert(!strcmp(Tb710fuDpAuxBus::diag.failure,"config_changed"));
+    const unsigned prior=writes;
+    assert(!tb710fu_dp_aux_restore() && writes==prior);
+    replaceConfig=false;
+    se[GENI_TX_PACK0/4]=0x7f8fe;
+    setTail({});
+    assert(tb710fu_dp_aux_restore());
+    restored();
+    return 0;
+}
+"""
+
+
 class DpAuxBusTest(unittest.TestCase):
+    def test_r20_se3_completion_and_busy(self):
+        self.run_replay(REPLAY.split("static void reject(", 1)[0] + R20)
+
     def test_borrow_se3(self):
+        self.run_replay(REPLAY)
+
+    def run_replay(self, code):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "bus.cpp"
             exe = Path(tmp) / ("bus.exe" if os.name == "nt" else "bus")
-            src.write_text(REPLAY, encoding="utf-8")
+            src.write_text(code, encoding="utf-8")
             cxx = shlex.split(os.environ.get("CXX", "c++"))
             subprocess.run([*cxx, "-std=c++17", "-fno-exceptions", "-Wall", "-Wextra", "-Werror",
                             "-I", str(INPUT), str(src), "-o", str(exe)], check=True)

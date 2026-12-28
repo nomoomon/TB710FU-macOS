@@ -56,6 +56,7 @@ static bool tb710fu_dp_aux_restore() {
 }
 static const char *tb710fu_dp_aux_status() { return "mock"; }
 static int tb710fu_dp_aux_run(uint32_t, bool (*)(), unsigned, bool) { assert(false); return 0; }
+static int tb710fu_dp_aux_run_policy(uint32_t, bool (*)(), unsigned, bool, unsigned) { assert(false); return 0; }
 static void tb710fu_cdc_reclaim_from_host() {
     assert(stopped && (!claims || !result || restores));
     ++returns;
@@ -160,7 +161,7 @@ static void IODelay(unsigned us) {
 @STOP@
 static void runBringupLocked(uint8_t lanes, bool hostReady) {
     assert(hardware.held && lanes == (hostReady ? 2 : 4));
-    assert(gDp.auxClaimed == (gDp.trial >= 40 && gDp.trial % 10 != 0));
+    assert(gDp.auxClaimed == (gDp.trial >= 40 && gDp.trial % 10 != 0 && gDp.trial % 10 != 5));
     ++starts;
     [[maybe_unused]] const bool reverse = gDp.orientation == 1;
     gDp.mapped = true;
@@ -592,7 +593,7 @@ class AuxRouteTest(unittest.TestCase):
         code = code.replace("@STABLE@", part("static bool eqDone(", "static void extractAdjust(") +
                             part("static bool activeLinkStable(", "static void dpWorker("))
         code = code.replace("@STATUS@", part("static int dpStatusSysctl(", "static int dpScanoutSysctl("))
-        code = code.replace("@TRIAL@", part("static int dpWcdStatusSysctl(", "static int dpTrialSysctl("))
+        code = code.replace("@TRIAL@", part("static int dpWcdStatusSysctl(", "// Keep the preselection marker"))
         code = code.replace("@STOP@", part("static bool validTrial(", "static void setHostReady(")
                             .replace('strlcpy(gDp.monitorName, "none", sizeof(gDp.monitorName));',
                                      'strcpy(gDp.monitorName, "none");'))

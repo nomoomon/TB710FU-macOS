@@ -29,8 +29,8 @@ static void setup() {
     chip[0x3a] = 1; chip[0x3b] = 3; chip[0x13] = 1; chip[0x19] = 5;
     chip[6] = 9; chip[4] = 0x14; chip[3] = 0x98; chip[5] = 1;
 }
-static void verifyRestored() {
-    assert(chip[0] == 2 && chip[3] == 0x98 && chip[4] == 0x14 && chip[5] == 1);
+static void verifyRestored(unsigned originalPage = 2) {
+    assert(chip[0] == originalPage && chip[3] == 0x98 && chip[4] == 0x14 && chip[5] == 1);
     assert(!chip[7] && !chip[0x25] && !chip[0x29] && !chip[0x80] && !chip[0x81]);
     assert(se[GENI_TX_PACK0/4] == 0x987 && !se[GENI_M_IRQ_EN/4]);
     assert(!Tb710fuDpAuxBus::switchPending && !Tb710fuDpAuxBus::config.pending);
@@ -157,7 +157,9 @@ static int sysctl_handle_string(sysctl_oid *, char *s, int n, sysctl_req *) {
     assert(!control.held && !event.held && int(strlen(s)) < n-1);
     strcpy(reply, s); return 0;
 }
+static int readSelector;
 static int sysctl_handle_int(sysctl_oid *, int *p, int, sysctl_req *r) {
+    readSelector = *p;
     if (r->newptr) *p = *r->newptr;
     return 0;
 }
@@ -168,6 +170,7 @@ static void (*tb710fu_cdc_reclaim_from_host)();
 static uint32_t regs[4096], cc[0x9000/4], qmp[0x3000/4], dpu[0x8f000/4];
 static bool rejectScanout, failCr, badEdid, fullHd, failEq, failVideo, stallFrame, splitReady;
 static unsigned silentBeforeSwitch;
+static unsigned maxTrainCode = 0x14, requestedCode;
 static bool (*mirror)(uint32_t);
 static int (*tb710fu_cdc_usb3_supply)(int);
 struct MmioRegion { uint32_t *va; };
@@ -189,7 +192,7 @@ namespace Usb3Phy {
 }
 #include "Tb710fuDpPhy.h"
 static uint32_t (*tb710fu_gop_mirror_prepare)(uint32_t, uint32_t) = [](uint32_t w, uint32_t h) {
-    assert((w == 640 && h == 480) || (w == 1920 && h == 1080));
+    assert((w == 640 && h == 480) || (w == 1280 && h == 720) || (w == 1920 && h == 1080));
     return rejectScanout ? 0u : 0x100000u;
 };
 static void (*tb710fu_gop_mirror_sink)(bool (*)(uint32_t)) = [](bool (*fn)(uint32_t)) { mirror = fn; };
@@ -307,10 +310,56 @@ int main() {
     assert(!gDp.stage && !gDp.auxClaimed && !gRoute.trial && gDp.evidence.frames == 92);
     Serial::verifyRestored();
 
-    // Automatic R19 path, not a forced trial. Nothing responds until the
-    // actual driver switches SBU after all 22 original hardware timeouts.
+    // R20: CC1, host, two lanes, pin 4, 7 long reads and 15 short
+    // probes. Reproduce a held bus through detach before allowing recovery.
     fullHd = true;
+    Serial::votes = 0x573c43ff;
+    Serial::chip[0] = 0;
+    Serial::requirePop = true;
+    Serial::injectRead = Serial::readCount + 1;
+    Serial::afterRead = {0,0,0,0,1};
+    phySetup(false);
+    notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,1,0);
+    dpWorker(nullptr,0);
+    assert(gDp.auxClaimed && gDp.evidence.error == -60 && gDp.evidence.stage == -3);
+    assert(gDp.discovery.reads == 7 && gDp.discovery.probes == 15 && silentBeforeSwitch == 22);
+    assert(!gDp.evidence.edid && !gDp.evidence.rate && !gDp.scanoutActive && !mirror);
+    const unsigned issued = Serial::commands;
+    dpBusSysctl(nullptr,nullptr,0,nullptr);
+    assert(strstr(reply,"transfers=3 error=busy at=0 write=1") && strstr(reply,"issued=1 commands=2"));
+    assert(strstr(reply,"first_busy=0/0/0/0/1") && strstr(reply,"recovery_state=0/0/0/0/1"));
+    notify(0,2,kAltmodeMuxNoConn,0,0,0,0);
+    dpWorker(nullptr,0);
+    assert(gDp.auxClaimed && Serial::commands == issued);
+    const unsigned heldSeq = gDp.discovery.sequence;
+    selectTrial(90);
+    assert(gDp.discovery.sequence == heldSeq + 1 && gDp.evidence.stopped);
+    assert(gDp.auxClaimed && gDp.evidence.error == -16 && Serial::commands == issued);
+    assert(!strcmp(gDp.evidence.busResult,"restore_pending"));
+    assert(gDp.busSequence == heldSeq);
+    dpBusSysctl(nullptr,nullptr,0,nullptr);
+    assert(strstr(reply,"bus_seq=") && strstr(reply,"first_busy=0/0/0/0/1"));
+    Serial::setTail({});
+    // Let the real worker retry the pending release on the next attach.
+    // Do not repair the driver state in the test.
+    silentBeforeSwitch = 0;
+    phySetup(false);
+    notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,1,0);
+    dpWorker(nullptr,0);
+    assert(gDp.stage == 5 && gDp.scanoutActive && silentBeforeSwitch == 22);
+    notify(0,2,kAltmodeMuxNoConn,0,0,0,0);
+    dpWorker(nullptr,0);
+    assert(!gDp.auxClaimed && !mirror);
+    Serial::verifyRestored(0);
+    // Automatic R19 path plus each R20 eligible residual on every
+    // register read, including page changes, route verification and undo.
+    for (uint32_t residual : {0u, GENI_M_RX_LAST, GENI_M_RX_WATERMARK, GENI_M_CMD_DONE})
     for (unsigned flip = 0; flip < 2; ++flip) {
+        Serial::votes = residual ? 0x573c43ff : 0x473c43ff;
+        Serial::chip[0] = residual ? 0 : 2;
+        Serial::lateEveryRead = residual != 0;
+        Serial::afterRead = {0,residual,0,0,0};
+        Serial::tailAcks = Serial::readCount = Serial::injectRead = 0;
         silentBeforeSwitch = 0;
         frames = 50;
         splitReady = flip != 0;
@@ -335,6 +384,10 @@ int main() {
         dpBusSysctl(nullptr,nullptr,0,nullptr);
         assert(strstr(reply,"irq=f status=0") && strstr(reply,"configured=1 used=71/a0301a"));
         assert(strstr(reply,"poll_irq=b mismatch=0/0/0"));
+        if (residual) {
+            assert(strstr(reply,"votes=573c43ff") && strstr(reply,"fail_at=-"));
+            assert(Serial::tailAcks == Serial::readCount && Serial::tailAcks > 40);
+        }
         dpEvidenceSysctl(nullptr,nullptr,0,nullptr);
         assert(strstr(reply,"mode=1920x1080@60 blocks=ok/ok"));
         notify(0,2,kAltmodeMuxNoConn,0,0,0,0);
@@ -342,8 +395,11 @@ int main() {
         assert(!gDp.auxClaimed && !gDp.stage && !DpScanout::frameCount() && !mirror);
         assert(Serial::masks == Serial::unmasks && !DpPhy::gPhy.dpGates);
         assert(qmp[0] == 1 && qmp[0x1c/4] == 15);
-        Serial::verifyRestored();
+        if (residual) assert(Serial::tailAcks == Serial::readCount);
+        Serial::verifyRestored(residual ? 0 : 2);
     }
+    Serial::chip[0] = 2;
+    Serial::lateEveryRead = Serial::requirePop = false;
     notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,1,0);
     splitReady = false;
     phySetup(false);
@@ -366,12 +422,43 @@ int main() {
     assert(!gDp.auxClaimed && !DpScanout::frameCount());
     Serial::verifyRestored();
     failEq = false;
-    // An in-use internal DMA2 or mixer must block the mirror without a write.
-    dpu[(0x15000+DpScanout::kFetch)/4] = 4;
-    selectTrial(81);
-    assert(gDp.evidence.error == -121 && !mirror && !dpu[DpScanout::kIntf0/4]);
-    assert(!strcmp(gDp.evidence.videoFailure,"dma2"));
-    dpu[(0x15000+DpScanout::kFetch)/4] = 0;
+    // With the switch still borrowed, fail the higher rates and require a
+    // fresh mode choice, training and actual frame at the surviving rate.
+    for (unsigned code : {0x0au, 0x06u}) {
+        maxTrainCode = code;
+        frames = 90;
+        selectTrial(81);
+        assert(gDp.scanoutActive && gDp.evidence.frames == 91);
+        assert(gDp.trainedRateMbps == code * 270 && gDp.evidence.training[0].error == -105);
+        assert(gDp.mode.hActive == (code == 0x0a ? 1920u : 640u));
+        assert(gDp.evidence.training[code == 0x0a ? 1 : 2].eq == 1);
+    }
+    maxTrainCode = 0x14;
+    selectTrial(51);
+    Serial::verifyRestored();
+    // Preserve every DPU word when an existing display owns a resource.
+    using namespace DpScanout;
+    auto occupied = [](const char *reason, unsigned reg, unsigned value,
+                       unsigned other=0, unsigned bits=0) {
+        static uint32_t saved[sizeof(dpu)/sizeof(*dpu)];
+        const auto original = dpu[reg/4], otherOriginal = dpu[other/4];
+        dpu[reg/4] = value;
+        if (other) dpu[other/4] = bits;
+        memcpy(saved,dpu,sizeof(dpu));
+        selectTrial(81);
+        assert(gDp.evidence.error == -121 && !mirror && !gDp.auxClaimed);
+        assert(!strcmp(gDp.evidence.videoFailure,reason));
+        assert(!memcmp(saved,dpu,sizeof(dpu)));
+        dpu[reg/4] = original;
+        if (other) dpu[other/4] = otherOriginal;
+        Serial::verifyRestored();
+    };
+    occupied("intf0",kIntf0,1);
+    occupied("dp_route",0x15000+kActive,1);
+    occupied("dma2",0x15000+kFetch,4);
+    occupied("ctl2",kCtl2+kActive,2);
+    occupied("lm2",0x15000+kActive,2,0x15000+0x008,1);
+    occupied("pp2",kIntf0+0x1000,1,kIntf0+0x1000+kMux,2);
     stallFrame = true;
     selectTrial(81);
     assert(gDp.evidence.error == -121 && !gDp.auxClaimed && !mirror && !dpu[DpScanout::kIntf0/4]);
@@ -382,12 +469,112 @@ int main() {
     assert(gDp.evidence.error == -123 && !gDp.auxClaimed && !DpScanout::frameCount() && !mirror);
     assert(!strcmp(gDp.evidence.videoFailure,"video_ready"));
     Serial::verifyRestored();
+    failVideo = false;
+    for (int invalid : {-1, 89, 91, 123, 144, 441, 4011, 2051, 600081, 3000081, 1000031, 2147483647}) {
+        sysctl_req bad{&invalid};
+        assert(dpTrialSysctl(&gDpTrialOid,nullptr,0,&bad) == EINVAL && !gRoute.pending);
+    }
+    fullHd = true;
+    chunkTimeout = true;
+    selectTrial(1000343);
+    assert(gDp.evidence.stage == 2 && !gDp.auxClaimed);
+    dpAuxDiagSysctl(nullptr,nullptr,0,nullptr);
+    assert(!chunkTimeout && strstr(reply,"reads8=2 retries8=1") && strstr(reply,"timeout_only=1"));
+    dpTraceSysctl(nullptr,nullptr,0,nullptr);
+    assert(strstr(reply," R0/8/8") && strstr(reply," R8/8/8"));
+    rejectSecondChunk = true;
+    selectTrial(2022181);
+    assert(gDp.evidence.stage == -3 && gDp.evidence.error == -5 && !gDp.evidence.edid);
+    assert(!gDp.evidence.caps[0] && !gDp.evidence.training[0].rate && !mirror && !gDp.auxClaimed);
+    rejectSecondChunk = false;
+    chunkTimeout = true;
+    selectTrial(2000151);
+    assert(gDp.evidence.stage == 3 && gDp.evidence.edid && !gDp.auxClaimed);
+    dpAuxDiagSysctl(nullptr,nullptr,0,nullptr);
+    assert(!chunkTimeout && strstr(reply,"reads4=2 retries4=1"));
+    dpEvidenceSysctl(nullptr,nullptr,0,nullptr);
+    assert(strstr(reply,"blocks=ok/ok") && strstr(reply,"trial_api=2 policy=1 chunk=4"));
+    badEdid = true;
+    selectTrial(12171);
+    assert(gDp.bistActive && gDp.evidence.rate == 2700 && !gDp.evidence.edid);
+    dpEvidenceSysctl(nullptr,nullptr,0,nullptr);
+    assert(strstr(reply,"blocks=skipped/-") && strstr(reply,"fixed_rate=2700 fixed_lanes=0 timing=1"));
+    selectTrial(122383);
+    assert(!gDp.bistActive && gDp.scanoutActive && mirror && gDp.auxClaimed);
+    assert(gDp.evidence.width == 1280 && gDp.evidence.lanes == 1 && gDp.evidence.rate == 2700);
+    const unsigned mirrorSeq = gDp.discovery.sequence;
+    selectTrial(90);
+    assert(gDp.discovery.sequence == mirrorSeq + 1 && gDp.busSequence == mirrorSeq);
+    assert(!gDp.auxClaimed && !gDp.stage && !mirror && gDp.evidence.stopped);
+    assert(!strcmp(gDp.evidence.busResult,"released"));
+    Serial::verifyRestored();
+    selectTrial(131081);
+    assert(gDp.evidence.error == -112 && !gDp.auxClaimed && !mirror);
+    badEdid = false;
+    maxTrainCode = 0x0a;
+    selectTrial(3081);
+    assert(gDp.evidence.error == -105 && gDp.evidence.training[0].rate == 5400);
+    assert(!gDp.evidence.training[1].rate && !gDp.auxClaimed && !mirror);
+    maxTrainCode = 0x14;
+    selectTrial(400081);
+    assert(gDp.evidence.error == -111 && !gDp.auxClaimed && !mirror);
+    const unsigned savedCommands = Serial::commands;
+    selectTrial(45);
+    assert(gDp.evidence.stage == 2 && !gDp.auxClaimed && savedCommands == Serial::commands);
+    selectTrial(0);
+    assert(gDp.scanoutActive && gDp.mode.hActive == 1920 && !gDp.trial);
+    selectTrial(321);
+    assert(!gDp.auxClaimed && !gDp.evidence.error && !mirror);
+    plan = kOnConnect + 42;
+    assert(dpTrialSysctl(&gDpTrialOid,nullptr,0,&req) == ENXIO && !gRoute.nextTrial);
+    notify(0,2,kAltmodeMuxNoConn,0,0,0,0);
+    dpWorker(nullptr,0);
+    assert(!gRoute.trial);
+    const unsigned detached = Serial::writes;
+    selectTrial(90);
+    assert(Serial::writes == detached && !gDp.auxClaimed && !gDp.evidence.error);
+    Serial::verifyRestored();
+    for (int invalid : {0, 90, 1433, 9999999}) {
+        plan = kOnConnect + invalid;
+        assert(dpTrialSysctl(&gDpTrialOid,nullptr,0,&req) == EINVAL && !gRoute.pending);
+    }
+    plan = kOnConnect + 42;
+    assert(!dpTrialSysctl(&gDpTrialOid,nullptr,0,&req) && gRoute.nextTrial == 42 && !gRoute.pending);
+    selectTrial(0);
+    assert(!gRoute.nextTrial && !gRoute.trial);
+    plan = kOnConnect + 321;
+    assert(!dpTrialSysctl(&gDpTrialOid,nullptr,0,&req) && gRoute.nextTrial == 321);
+    selectTrial(90);
+    assert(!gRoute.nextTrial);
+    const auto beforeArm = gDp.discovery.sequence;
+    plan = kOnConnect + 1000343;
+    assert(!dpTrialSysctl(&gDpTrialOid,nullptr,0,&req) && !gRoute.pending);
+    sysctl_req get{nullptr};
+    assert(!dpTrialSysctl(&gDpTrialOid,nullptr,0,&get) && readSelector == plan);
+    assert(Serial::writes == detached && gDp.discovery.sequence == beforeArm);
+    notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,0,0);
+    dpWorker(nullptr,0);
+    assert(gRoute.nextTrial == 1000343 && !gRoute.trial && Serial::writes == detached);
+    notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,1,0);
+    assert(gRoute.trial == 1000343 && !gRoute.nextTrial);
+    dpWorker(nullptr,0);
+    assert(gDp.trial == 1000343 && gDp.discovery.sequence == beforeArm + 1);
+    assert(gDp.evidence.stage == 2 && !gDp.auxClaimed && !mirror && !gDp.evidence.error);
+    notify(0,2,kAltmodeMuxNoConn,0,0,0,0);
+    dpWorker(nullptr,0);
+    assert(!gRoute.trial && !gRoute.nextTrial);
+    notify(0,0,kAltmodeMuxUsb3Dp,QCOM_ALTMODE_DP_SVID,4,1,0);
+    dpWorker(nullptr,0);
+    assert(!gDp.trial && gDp.scanoutActive && gDp.mode.hActive == 1920);
+    selectTrial(90);
+    Serial::verifyRestored();
 }
 """
 
 WIRE = r"""
 static uint8_t tx[20], rx[16];
 static unsigned indexTx, indexRx, edidPos;
+static bool chunkTimeout, rejectSecondChunk;
 static uint32_t rd(uint32_t off) {
     if (off == kAux+kRegAuxData) return indexRx++ ? uint32_t(rx[indexRx-2]) << 8 : 0;
     if (off == kLink+kRegMainlinkReady) return !failVideo;
@@ -404,33 +591,51 @@ static void wr(uint32_t off, uint32_t value) {
     indexRx = 0;
     memset(rx, 0, sizeof(rx));
     const unsigned addr = (tx[1] << 8) | tx[2];
-    if (Serial::chip[3] == 0x98) {
+    const bool inherited = gDp.trial && (gDp.trial%10 == 0 || gDp.trial%10 == 5);
+    if (!inherited && Serial::chip[3] == 0x98) {
         assert(!addr && (tx[0] & 0x10) && fullHd);
         ++silentBeforeSwitch;
         regs[kRegIntrStatus/4] = kIntrTimeout;
         return;
     }
-    assert(Serial::chip[3] == 0xf8);
-    assert(Serial::chip[7] == (gDp.orientation ? 0x84 : 0x48));
+    assert(inherited || Serial::chip[3] == 0xf8);
+    assert(inherited || Serial::chip[7] == (gDp.orientation ? 0x84 : 0x48));
     assert(Serial::se[GENI_SE_IRQ_EN/4] == 15 && !Serial::se[GENI_SCL_COUNTERS/4]);
+    if (!addr && chunkTimeout) {
+        assert((tx[0] & 0x10) && (tx[3] == 7 || tx[3] == 3));
+        chunkTimeout = false;
+        regs[kRegIntrStatus/4] = kIntrTimeout;
+        return;
+    }
+    if (addr == 4 && rejectSecondChunk) {
+        assert(tx[3] == 3 && (tx[0] & 0x10));
+        regs[kRegIntrStatus/4] = kIntrWrongCnt;
+        return;
+    }
     if (value & 0x100) {
         assert(addr == 0x50);
         if (tx[0] & 0x10) {
-            if (!edidPos) memset(rx+1,255,6);
-            if (edidPos == 32) rx[3] = 0x20;
-            if (edidPos == 112 && !badEdid) {
-                rx[14] = unsigned(fullHd);
-                rx[15] = fullHd ? 0xe5 : 0xe6;
+            uint8_t image[256] = {};
+            memset(image+1,255,6);
+            image[35] = 0x20;
+            if (!badEdid) {
+                image[126] = unsigned(fullHd);
+                image[127] = fullHd ? 0xe5 : 0xe6;
             }
-            if (fullHd && edidPos == 128) {
+            if (fullHd) {
                 // CTA video data block, VIC 16 (1920x1080 at 60 Hz).
-                rx[0] = 2; rx[1] = 3; rx[2] = 6; rx[4] = 0x41; rx[5] = 16;
+                image[128] = 2; image[129] = 3; image[130] = 6; image[132] = 0x41;
+                image[133] = 16; image[255] = 0xa4;
             }
-            if (fullHd && edidPos == 240) rx[15] = 0xa4;
+            const unsigned len = unsigned(tx[3])+1;
+            assert(len <= 16 && edidPos+len <= sizeof(image));
+            memcpy(rx,image+edidPos,len);
         } else edidPos = tx[4];
     } else if (addr == 0) {
         rx[0] = 0x14; rx[1] = 0x14; rx[2] = 2;
-    } else if (addr == 0x202 && !failCr) {
+    } else if (addr == 0x100 && !(tx[0] & 0x10)) {
+        requestedCode = tx[4];
+    } else if (addr == 0x202 && !failCr && requestedCode <= maxTrainCode) {
         rx[0] = failEq ? 0x11 : 0x77; rx[2] = 1;
     }
     regs[kRegIntrStatus/4] = kIntrAuxDone;
